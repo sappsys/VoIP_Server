@@ -22,6 +22,12 @@ type BridgePair struct {
 	Log      *slog.Logger
 	Registry *Registry
 	Calls    *Manager // when set, its sessions follow hunt answers and transfers
+	// InCallDigits, when set, is offered the recent DTMF digits of one side of a
+	// bridged call after each key press (byCaller: the caller's side). It returns
+	// true if it acted on them, which clears that side's digits. It runs on the
+	// bridge's media goroutine: anything that stops the bridge (park, transfer)
+	// must be started on another goroutine.
+	InCallDigits func(ac *ActiveCall, byCaller bool, digits string) bool
 
 	tonesMu sync.RWMutex
 }
@@ -160,7 +166,7 @@ func (b *BridgePair) runCall(ctx context.Context, ac *ActiveCall, hc *holdContro
 		b.Calls.Reassign(ac.SessionID, ac.CallerExt, ac.CalleeExt)
 	}
 
-	stopBridge, stats, err := b.startControllableBridge(ac.In, ac.Out)
+	stopBridge, stats, err := b.startControllableBridge(ac, ac.In, ac.Out)
 	if err != nil {
 		if b.Log != nil {
 			b.Log.Warn("bridge start failed", "caller", ac.CallerExt, "callee", ac.CalleeExt, "error", err)

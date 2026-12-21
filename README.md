@@ -74,7 +74,7 @@ Default codes (all configurable):
 | `*66` | Redial last number you dialed |
 | `*69` | Call return — dial last caller |
 | `*77` | Attended transfer — hold other party, then dial target ext |
-| `*85` | Park call (slot = your extension number) |
+| `*85` | Park call (slot = your extension number): key it during the call, or dial it on a second line |
 | `*86<ext>` | Retrieve parked call (e.g. `*86101`) |
 | `*78` | DND on |
 | `*79` | DND off |

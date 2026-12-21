@@ -1180,7 +1180,7 @@ func (h *holdController) enter(holderIsCaller bool) {
 
 func (h *holdController) recoverBridgeLocked() {
 	prepareLegsForBridge(h.in, h.out)
-	stop, stats, err := h.b.startControllableBridge(h.in, h.out)
+	stop, stats, err := h.b.startControllableBridge(h.ac, h.in, h.out)
 	if err != nil {
 		if h.log != nil {
 			h.log.Warn("bridge restart after failed hold failed", "error", err)
@@ -1373,7 +1373,7 @@ waitUnhold:
 	var stats *audiobridge.RelayStats
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		stop, stats, err = h.b.startControllableBridge(h.in, h.out)
+		stop, stats, err = h.b.startControllableBridge(h.ac, h.in, h.out)
 		if err == nil {
 			break
 		}
@@ -1468,16 +1468,16 @@ func (ac *ActiveCall) waitHoldSettled(max time.Duration) {
 	}
 }
 
-func (b *BridgePair) startControllableBridge(in, out Leg) (func() error, *audiobridge.RelayStats, error) {
+func (b *BridgePair) startControllableBridge(ac *ActiveCall, in, out Leg) (func() error, *audiobridge.RelayStats, error) {
 	if in == nil || out == nil {
 		return nil, nil, fmt.Errorf("bridge: missing leg")
 	}
-	return b.startTranscodingBridge(in, out)
+	return b.startTranscodingBridge(in, out, b.digitHandler(ac))
 }
 
 // startTranscodingBridge is the only media path for two-party calls (extension,
 // trunk, transfer, park, hunt, etc.).
-func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession) (func() error, *audiobridge.RelayStats, error) {
+func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession, onDigit audiobridge.DigitFunc) (func() error, *audiobridge.RelayStats, error) {
 	prepareLegsForBridge(a, c)
 
 	if err := validateBridgeLegRTP(a); err != nil {
@@ -1508,7 +1508,7 @@ func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession) (func() er
 	if !ok1 || !ok2 {
 		return nil, nil, fmt.Errorf("pcm bridge: unsupported dialog type")
 	}
-	return audiobridge.StartTranscodingBridge(b.Log, legAS, legBS)
+	return audiobridge.StartTranscodingBridgeDigits(b.Log, legAS, legBS, onDigit)
 }
 
 func validateBridgeLegRTP(d diago.DialogSession) error {

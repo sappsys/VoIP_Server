@@ -46,6 +46,12 @@ type relay struct {
 	enc                *pcmcodec.PCMWriter
 	out                io.Writer
 	clock              timeline
+
+	onDigit    DigitFunc
+	digitTS    uint32 // RTP timestamp and event of the last digit reported
+	digitCode  byte
+	digitArmed bool // a key press is in progress and not yet reported
+	digitSeen  bool
 }
 
 // negotiate refreshes codec state if either leg has a new media session.
@@ -118,6 +124,7 @@ func (r *relay) run(ctx context.Context) error {
 func (r *relay) forward(payload []byte, hdr *rtp.Header) {
 	if hdr != nil && hdr.PayloadType != r.fromCodec.PayloadType {
 		if r.fromEvent != 0 && hdr.PayloadType == r.fromEvent {
+			r.noteDigit(payload, hdr)
 			r.forwardEvent(payload, hdr)
 		}
 		return // comfort noise and unknown payloads are not audio in this codec
@@ -161,6 +168,46 @@ func (r *relay) forwardEvent(payload []byte, hdr *rtp.Header) {
 		r.shift(gap)
 	}
 	_, _ = pw.WriteSamples(payload, 0, hdr.Marker, r.toEvent)
+}
+
+// noteDigit reports a finished key press. An RFC 4733 event is repeated in
+// several packets and its end packet is sent up to three times, so a digit is
+// reported at its first end packet only. Some senders give consecutive presses
+// the same timestamp, so a press is told apart by its packets without the end
+// bit, and only an end packet repeating the last one (same timestamp and key,
+// nothing in between) is a duplicate.
+func (r *relay) noteDigit(payload []byte, hdr *rtp.Header) {
+	if r.onDigit == nil || len(payload) < 4 {
+		return
+	}
+	code := payload[0]
+	if payload[1]&0x80 == 0 {
+		r.digitArmed = true
+		return
+	}
+	if !r.digitArmed && r.digitSeen && hdr.Timestamp == r.digitTS && code == r.digitCode {
+		return
+	}
+	r.digitArmed, r.digitSeen = false, true
+	r.digitTS, r.digitCode = hdr.Timestamp, code
+	if d, ok := eventDigit(code); ok {
+		r.onDigit(r.aToB, d)
+	}
+}
+
+// eventDigit maps an RFC 4733 DTMF event code to its key.
+func eventDigit(code byte) (rune, bool) {
+	switch {
+	case code <= 9:
+		return rune('0' + code), true
+	case code == 10:
+		return '*', true
+	case code == 11:
+		return '#', true
+	case code <= 15:
+		return rune('A' + code - 12), true
+	}
+	return 0, false
 }
 
 func (r *relay) shift(gap uint32) {

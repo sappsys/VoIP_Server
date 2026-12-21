@@ -45,6 +45,7 @@ type ActiveCall struct {
 	bridgeCodecB         diagomedia.Codec
 	bridgeCodecsSaved    bool
 	Parked               bool
+	digits               callDigits // DTMF keyed during the call, per side
 
 	holdMu        sync.Mutex
 	holdCancel    context.CancelFunc

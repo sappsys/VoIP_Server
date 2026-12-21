@@ -39,11 +39,12 @@ type audioProbe struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu      sync.Mutex
-	window  []float64
-	last    time.Time
-	packets int
-	muted   bool
+	mu       sync.Mutex
+	window   []float64
+	last     time.Time
+	packets  int
+	muted    bool
+	pauseAck chan struct{} // closed by the writer once it has seen muted
 }
 
 func startProbe(ctx context.Context, t *testing.T, name string, leg diago.DialogSession, freq float64) *audioProbe {
@@ -71,6 +72,10 @@ func startProbe(ctx context.Context, t *testing.T, name string, leg diago.Dialog
 		for pCtx.Err() == nil && leg.Context().Err() == nil {
 			p.mu.Lock()
 			muted := p.muted
+			if muted && p.pauseAck != nil {
+				close(p.pauseAck)
+				p.pauseAck = nil
+			}
 			p.mu.Unlock()
 			if muted {
 				time.Sleep(20 * time.Millisecond)
@@ -141,6 +146,19 @@ func (p *audioProbe) mute(on bool) {
 	p.mu.Lock()
 	p.muted = on
 	p.mu.Unlock()
+}
+
+// pauseWriting stops the probe's tone and returns once its writer has stopped
+// writing, so the caller may write on the leg itself (DTMF). mute(false) resumes.
+func (p *audioProbe) pauseWriting() {
+	ack := make(chan struct{})
+	p.mu.Lock()
+	p.muted, p.pauseAck = true, ack
+	p.mu.Unlock()
+	select {
+	case <-ack:
+	case <-time.After(time.Second): // writer gone (leg ended): nothing writes
+	}
 }
 
 func (p *audioProbe) reset() {

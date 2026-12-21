@@ -170,7 +170,8 @@ is the default when an extension file omits its own limit. Calls over either lim
 
 ### REQ-PBX-3 — Feature codes
 Configurable star codes: redial, call return, transfer, park, park retrieve, DND
-on/off. DND blocks inbound dialling.
+on/off. DND blocks inbound dialling. The park code MUST also work when keyed
+during a call (RFC 4733 DTMF): it parks that call in the keying extension's slot.
 
 ### REQ-PBX-4 — Standard call features
 Hunt groups, conferences, paging, trunks (inbound/outbound), park/retrieve,
@@ -205,7 +206,7 @@ regress. These are guarded by requirement tests.
 | REQ-AUDIO-LATENCY | `audiobridge/bridge_requirements_test.go`, `audiobridge/requirements_codec_test.go` | `mixed_codec_integration_test.go` (bridge liveness under transcoding/passthrough) |
 | REQ-PBX-1 | `registrar/*_test.go` | `sip_integration_test.go` (`TestSIPRegisterExtension`), `process_integration_test.go` (registrations survive a restart) |
 | REQ-PBX-2 | `manager_test.go` | `call_flows_integration_test.go` (`TestREQ_PBX_MaxCallsBusy`) |
-| REQ-PBX-3 | `pbx/features_test.go` | `features_integration_test.go` (`TestREQ_PBX_DNDBlocksInboundDial`), `handoff_integration_test.go` (`TestREQ_PBX_ParkAndRetrieveByThirdParty`, `TestREQ_PBX_ParkedPartyHangupFreesSlot`), `services_integration_test.go` (`TestREQ_PBX_CallReturnAfterMissedCall`), `more_services_integration_test.go` (`TestREQ_PBX_ParkSlotOccupied`) |
+| REQ-PBX-3 | `pbx/features_test.go` | `features_integration_test.go` (`TestREQ_PBX_DNDBlocksInboundDial`), `handoff_integration_test.go` (`TestREQ_PBX_ParkAndRetrieveByThirdParty`, `TestREQ_PBX_ParkedPartyHangupFreesSlot`), `incall_park_integration_test.go` (`TestREQ_PBX_ParkKeyedDuringCall`), `services_integration_test.go` (`TestREQ_PBX_CallReturnAfterMissedCall`), `more_services_integration_test.go` (`TestREQ_PBX_ParkSlotOccupied`) |
 | REQ-PBX-4 | package tests | `services_integration_test.go` (paging, trunks), `more_services_integration_test.go` (hunt no-answer, presence), `handoff_integration_test.go` (`TestREQ_PBX_HuntGroupCallHasLastingAudio`), `video_integration_test.go`, `message_integration_test.go` |
 | REQ-PBX-5 | requirement suites above | integration suites above |
 

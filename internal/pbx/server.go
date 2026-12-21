@@ -155,6 +155,7 @@ func New(cfg *config.Config, cfgDir, extDir string, exts map[string]*config.Exte
 	}
 	s.registry.OnRegister = s.callBridged
 	s.bridge = &call.BridgePair{Log: log, Registry: s.registry, Calls: s.calls, Tones: toneProfile}
+	s.bridge.InCallDigits = s.inCallDigits
 	s.dg = diago.NewDiago(ua, append(dgOpts, diago.WithReferHandler(s.handleRefer))...)
 	// diago installs handlers of its own; these have to replace them.
 	reg.Attach(srv)

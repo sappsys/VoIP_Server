@@ -2,6 +2,7 @@ package pbx
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/emiago/diago"
@@ -83,6 +84,32 @@ func (s *Server) handlePark(in *diago.DialogServerSession, from string) {
 	}
 	s.log.Info("call parked", "slot", from, "by", from)
 	s.confirm(in)
+}
+
+// inCallDigits acts on a feature code keyed during a bridged call. Only park is
+// recognised: *85 (the configured code) keyed by an extension parks the call in
+// that extension's slot, as dialling *85 on a second line would.
+func (s *Server) inCallDigits(ac *call.ActiveCall, byCaller bool, digits string) bool {
+	code := s.codes().Park
+	if code == "" || !strings.HasSuffix(digits, code) {
+		return false
+	}
+	ext := ac.CalleeExt
+	if byCaller {
+		ext = ac.CallerExt
+	}
+	if _, ok := s.extensions()[ext]; !ok {
+		return false // a trunk caller cannot park
+	}
+	// Parking stops the bridge that reported the digits: not on its goroutine.
+	go func() {
+		if err := s.bridge.Park(s.park, ext, ac, byCaller, s.mohDir()); err != nil {
+			s.log.Info("park refused", "by", ext, "keyed", "in-call", "error", err)
+			return
+		}
+		s.log.Info("call parked", "slot", ext, "by", ext, "keyed", "in-call")
+	}()
+	return true
 }
 
 func (s *Server) handleParkRetrieve(ctx context.Context, in *diago.DialogServerSession, c caller, slot string) {

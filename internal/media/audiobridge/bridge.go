@@ -65,17 +65,28 @@ func CanBridge(a, b diagomedia.Codec) bool {
 // StartTranscodingBridge relays audio between two legs through PCM transcoding.
 // This is the only supported two-party media path.
 func StartTranscodingBridge(log *slog.Logger, legA, legB SessionLeg) (stop func() error, stats *RelayStats, err error) {
-	return startPCMBridge(log, legA, legB)
+	return startPCMBridge(log, legA, legB, nil)
+}
+
+// DigitFunc receives each DTMF digit (RFC 4733) a leg sends while bridged, once
+// per key press. fromA is true for digits from leg A. It runs on the relay's
+// goroutine and must not block or stop the bridge itself.
+type DigitFunc func(fromA bool, digit rune)
+
+// StartTranscodingBridgeDigits is StartTranscodingBridge that also reports the
+// DTMF digits each leg sends. The digits are still passed on to the other leg.
+func StartTranscodingBridgeDigits(log *slog.Logger, legA, legB SessionLeg, onDigit DigitFunc) (stop func() error, stats *RelayStats, err error) {
+	return startPCMBridge(log, legA, legB, onDigit)
 }
 
 // StartPCMBridge relays audio between legs with minimal buffering. Transcoding is
 // used only when negotiated codecs differ. Relay writers use WriteSamples so RTP
 // is forwarded immediately (not playback-paced).
 func StartPCMBridge(log *slog.Logger, legA, legB SessionLeg) (stop func() error, stats *RelayStats, err error) {
-	return startPCMBridge(log, legA, legB)
+	return startPCMBridge(log, legA, legB, nil)
 }
 
-func startPCMBridge(log *slog.Logger, legA, legB SessionLeg) (func() error, *RelayStats, error) {
+func startPCMBridge(log *slog.Logger, legA, legB SessionLeg, onDigit DigitFunc) (func() error, *RelayStats, error) {
 	codecA, ok := NegotiatedCodec(LegMediaSession(legA))
 	if !ok {
 		return nil, nil, fmt.Errorf("leg A codec unknown")
@@ -105,7 +116,7 @@ func startPCMBridge(log *slog.Logger, legA, legB SessionLeg) (func() error, *Rel
 
 	startRelay := func(from, to SessionLeg, aToB bool) {
 		defer wg.Done()
-		errCh <- (&relay{log: log, stats: stats, aToB: aToB, from: from, to: to}).run(ctx)
+		errCh <- (&relay{log: log, stats: stats, aToB: aToB, from: from, to: to, onDigit: onDigit}).run(ctx)
 	}
 
 	go startRelay(legA, legB, true)
