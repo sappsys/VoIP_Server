@@ -11,7 +11,7 @@ realm = "voip.local"
 moh_dir = "assets/moh"
 # SIP OPTIONS keepalive to registered phones (seconds). Default 30. Set 0 to disable.
 options_keepalive_seconds = 30
-# SIP OPTIONS keepalive to trunks with keepalive=options (seconds). Default 30. Set 0 to disable.
+# SIP OPTIONS keepalive to trunks with keepalive = "options" (seconds). Default 30. Set 0 to disable.
 trunk_keepalive_seconds = 30
 # REGISTER expiry bounds (seconds).
 register_min_expiry = 60
@@ -62,6 +62,8 @@ path = "data/pbx.db"
 
 [paths]
 extensions_dir = "extensions"
+# Trunks added in the web UI, one file each (they hold the provider password).
+trunks_dir = "trunks"
 # Optional: extra static remote-phonebook XML files served under /phonebook/<name>.xml.
 # The database-backed /phonebook/directory.xml is always available.
 phonebook_dir = "phonebook"
@@ -115,7 +117,8 @@ role = "admin"
 # password = "trunkpass"
 # transport = "udp"
 # inbound_hosts = ["203.0.113.0/24"]  # further addresses the provider calls from
-# keepalive = "options"   # options (default), register (SIP REGISTER refresh), or off
-# keepalive_seconds = 30  # OPTIONS interval for NAT/liveness (per trunk)
+# register = true         # send SIP REGISTER: needed for the provider to send you calls
+# keepalive = "options"   # OPTIONS ping, options (default) or off: liveness and NAT, not a registration
+# keepalive_seconds = 30  # OPTIONS interval (per trunk)
 # register_expiry_seconds = 3600  # REGISTER Expires for re-registration (per trunk)
 # enabled = true

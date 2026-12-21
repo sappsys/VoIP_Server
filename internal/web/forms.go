@@ -19,7 +19,7 @@ func rowActions(editLinkHTML, deleteHTML string) string {
 		return ""
 	}
 	if editLinkHTML != "" && deleteHTML != "" {
-		return editLinkHTML + " " + deleteHTML
+		return `<div class="row-actions">` + editLinkHTML + deleteHTML + `</div>`
 	}
 	return editLinkHTML + deleteHTML
 }
@@ -69,11 +69,11 @@ func editPanelTitle(editing bool, addTitle, editTitle string) string {
 	return addTitle
 }
 
-func editSubmitLabel(editing bool) string {
+func editSubmitLabel(editing bool, what string) string {
 	if editing {
 		return "Save changes"
 	}
-	return "Add"
+	return "Add " + what
 }
 
 func modeSelect(current string) string {

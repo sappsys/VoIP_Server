@@ -78,7 +78,7 @@ Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default 
 
 - Set PBX `external_host` in `config.toml` to the IP phones use to reach the server.
 - Open UDP 5060 (SIP) and the RTP ports on the firewall. Set the RTP ports with `rtp_port_start` / `rtp_port_end` under `[media]`; without them any free port may be used.
-- Place your own royalty-cleared `.wav` files in the MOH directory (`assets/moh` by default); they play in alphanumeric order. MOH is not bundled in the public repo — see `assets/moh/README.md`.
+- Place your own royalty-cleared `.wav` files in the MOH directory (`assets/moh` by default); or manage them on the web UI's Settings page (admins): upload, listen, download, delete, and choose which play and in what order (drag the rows or use the arrows, then Save playlist). With Random on, each caller put on hold hears them in a new random order. The choice is stored as `playlist.txt` in that directory; without it all files play in alphanumeric order. Once there is a playlist, files copied in by hand are listed but not played until selected. A change applies to the next caller put on hold, without a restart. The service user must be able to write to the directory. MOH is not bundled in the public repo — see `assets/moh/README.md`.
 
 ---
 
@@ -88,10 +88,10 @@ URL: `http://<server>:7030` (default `admin` / `admin`).
 
 | Page | Purpose |
 |------|---------|
-| Dashboard | Active calls, registered extensions |
+| Dashboard | Extensions and trunks configured/registered, one line per trunk and per extension (live) |
 | Extensions | Create/edit extension TOML files |
 | Hunt / Conferences / Paging | SQLite-managed features |
-| Trunks | Inbound route targets (credentials in `config.toml`) |
+| Trunks | Add/edit/delete trunks (files in `trunks/`), inbound route targets; `config.toml` trunks are read-only here |
 | Reload | Re-read `config.toml` and extensions without restart |
 
 Change the default passwords before production.
@@ -172,10 +172,11 @@ The archive includes:
 
 - `config.toml` (server, trunks, features, web users seed)
 - `extensions/*.toml` (SIP extension credentials and settings)
+- `trunks/trunk-*.toml` (trunks added in the web UI, with their provider credentials). Restoring a backup made before this existed leaves the current trunk files alone
 - SQLite database (`data/pbx.db` by default) — hunt groups, conferences, paging, trunk routes, phonebook DB, web users, call log
 - Optional: MOH WAV files and static phonebook XML
 
-Restore replaces those files and reloads the running PBX configuration (no restart required for SIP/extensions; restart recommended after trunk or listen-address changes).
+Restore replaces those files and reloads the running PBX configuration (no restart required for SIP/extensions or trunks: trunk keepalives pick up changes within 10 seconds; restart after listen-address changes). Restored files are written mode 0640.
 
 Manual database backup before upgrades:
 

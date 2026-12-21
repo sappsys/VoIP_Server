@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/emiago/diago"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/sappsys/VoIP_Server/internal/config"
@@ -302,7 +303,7 @@ func (h *Handler) notifySubscription(sub *Subscription, subState string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()
-	res, err := client.Do(ctx, req)
+	res, err := diago.ClientDo(ctx, client, req)
 	if err != nil {
 		h.log.Debug("presence notify failed", "watcher", sub.Watcher, "watched", sub.Watched, "error", err)
 		return

@@ -29,6 +29,7 @@ type DialogServerSession struct {
 
 	mediaConf MediaConfig
 	closed    atomic.Uint32
+	ua        *sipgo.DialogUA // VoIP_Server patch: for SetAdvertisedAddress
 }
 
 func (d *DialogServerSession) Id() string {
@@ -303,6 +304,9 @@ func (d *DialogServerSession) Hangup(ctx context.Context) error {
 	state := d.LoadState()
 	if state >= sip.DialogStateConfirmed {
 		return d.Bye(ctx)
+	}
+	if state == sip.DialogStateEstablished { // VoIP_Server patch
+		return d.hangupUnacked(ctx)
 	}
 	return d.Respond(sip.StatusTemporarilyUnavailable, "Temporarly unavailable", nil)
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -93,6 +94,11 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate() error {
 	schema := `
+CREATE TABLE IF NOT EXISTS web_prefs (
+  user_id INTEGER PRIMARY KEY,
+  theme TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS web_users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL UNIQUE,
@@ -315,7 +321,25 @@ func (s *Store) UpsertWebUser(username, passwordHash, role string) error {
 }
 
 func (s *Store) DeleteWebUser(id int64) error {
+	if _, err := s.db.Exec(`DELETE FROM web_prefs WHERE user_id=?`, id); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`DELETE FROM web_users WHERE id=?`, id)
+	return err
+}
+
+// WebLook returns a user's theme and light/dark mode, empty if never chosen.
+func (s *Store) WebLook(userID int64) (theme, mode string, err error) {
+	err = s.db.QueryRow(`SELECT theme, mode FROM web_prefs WHERE user_id=?`, userID).Scan(&theme, &mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return theme, mode, err
+}
+
+func (s *Store) SetWebLook(userID int64, theme, mode string) error {
+	_, err := s.db.Exec(`INSERT INTO web_prefs(user_id, theme, mode) VALUES(?,?,?)
+		ON CONFLICT(user_id) DO UPDATE SET theme=excluded.theme, mode=excluded.mode`, userID, theme, mode)
 	return err
 }
 
@@ -684,6 +708,12 @@ func (s *Store) SaveTrunkRoute(t TrunkRoute) error {
 	_, err := s.db.Exec(`INSERT INTO trunk_routes(trunk_id, route_type, route_target) VALUES(?,?,?)
 		ON CONFLICT(trunk_id) DO UPDATE SET route_type=excluded.route_type, route_target=excluded.route_target`,
 		t.TrunkID, t.RouteType, t.RouteTarget)
+	return err
+}
+
+// DeleteTrunkRoute forgets the inbound route of a deleted trunk.
+func (s *Store) DeleteTrunkRoute(trunkID int) error {
+	_, err := s.db.Exec(`DELETE FROM trunk_routes WHERE trunk_id=?`, trunkID)
 	return err
 }
 

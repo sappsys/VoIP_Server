@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
 func validateArchive(files map[string][]byte) (*Manifest, error) {
@@ -44,7 +46,8 @@ func Restore(layout Layout, files map[string][]byte) error {
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(dest, data, 0o644)
+		// config.toml, extensions and trunks hold passwords: not world-readable.
+		return os.WriteFile(dest, data, 0o640)
 	}
 
 	if data, ok := files[manifest.ConfigFile]; ok {
@@ -77,8 +80,32 @@ func Restore(layout Layout, files map[string][]byte) error {
 		}
 	}
 
+	// Backups made before trunks could be added in the web UI have no trunks
+	// directory: the trunks there now are left alone.
+	if manifest.TrunksDir != "" {
+		if err := cleanDir(layout.TrunksDir, ".toml"); err != nil {
+			return err
+		}
+		trPrefix := filepath.ToSlash(manifest.TrunksDir) + "/"
+		for path, data := range files {
+			if !strings.HasPrefix(path, trPrefix) {
+				continue
+			}
+			rel := strings.TrimPrefix(path, trPrefix)
+			if rel == "" || strings.Contains(rel, "/") || !strings.HasSuffix(rel, ".toml") {
+				continue
+			}
+			if err := writeFile(filepath.Join(layout.TrunksDir, rel), data); err != nil {
+				return err
+			}
+		}
+	}
+
 	if manifest.IncludeMOH && manifest.MOHDir != "" {
 		if err := cleanDir(layout.MOHDir, ".wav"); err != nil {
+			return err
+		}
+		if err := cleanDir(layout.MOHDir, config.MOHPlaylistFile); err != nil {
 			return err
 		}
 		mohPrefix := filepath.ToSlash(manifest.MOHDir)

@@ -4,8 +4,8 @@
   "description": "Voice over IP private branch exchange control panel",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f1419",
-  "theme_color": "#0f1419",
+  "background_color": "#0a0b0d",
+  "theme_color": "#0a0b0d",
   "icons": [
     {
       "src": "/web/icon-192.png",

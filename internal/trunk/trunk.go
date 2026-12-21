@@ -26,6 +26,13 @@ type Handler struct {
 
 	addrMu sync.Mutex
 	addrs  map[string]resolved // trunk host -> addresses
+
+	reachMu    sync.Mutex
+	preferred  map[string]string // trunk server -> the address of it in use
+	advertised map[int]diago.AdvertisedAddress
+
+	statusMu sync.Mutex
+	states   map[int]*trunkState // trunk ID -> last keepalive result
 }
 
 type resolved struct {
@@ -53,7 +60,7 @@ func parseTrunkURI(host, user string) sip.Uri {
 }
 
 // target finds the trunk for a prefix and completes opts for calling through it.
-func (h *Handler) target(prefix, rest string, opts call.ConnectOpts) (sip.Uri, call.ConnectOpts, error) {
+func (h *Handler) target(ctx context.Context, prefix, rest string, opts call.ConnectOpts) (sip.Uri, call.ConnectOpts, error) {
 	t := h.cfgSnapshot().TrunkByPrefix(prefix)
 	if t == nil {
 		return sip.Uri{}, opts, fmt.Errorf("no enabled trunk with prefix %s", prefix)
@@ -65,9 +72,11 @@ func (h *Handler) target(prefix, rest string, opts call.ConnectOpts) (sip.Uri, c
 		// still named in P-Asserted-Identity.
 		opts.FromUser, opts.FromHost = t.Username, uri.Host
 	}
-	opts.DialDestination = trunkServerDest(t.Server)
+	opts.DialDestination = h.serverAddr(ctx, t.Server)
+	opts.Advertise = h.Advertised(t.ID)
 	opts.DialTransport = t.Transport
 	opts.CalleeExt = prefix + rest
+	opts.Trunk = t.Name
 	if h.Log != nil {
 		h.Log.Debug("trunk outbound", "trunk", t.Name, "prefix", prefix, "dest", uri.String(), "from", opts.CallerExt)
 	}
@@ -76,7 +85,7 @@ func (h *Handler) target(prefix, rest string, opts call.ConnectOpts) (sip.Uri, c
 
 // Outbound connects a caller to a number on the trunk with the given prefix.
 func (h *Handler) Outbound(ctx context.Context, dg call.Dialer, in *diago.DialogServerSession, prefix, rest string, opts call.ConnectOpts, mohPath string, bp *call.BridgePair) error {
-	uri, opts, err := h.target(prefix, rest, opts)
+	uri, opts, err := h.target(ctx, prefix, rest, opts)
 	if err != nil {
 		_ = in.Respond(sip.StatusNotFound, "Trunk Not Found", nil)
 		return err
@@ -86,7 +95,7 @@ func (h *Handler) Outbound(ctx context.Context, dg call.Dialer, in *diago.Dialog
 
 // Dial rings a number on a trunk without a caller (transfer target).
 func (h *Handler) Dial(ctx context.Context, dg call.Dialer, prefix, rest string, opts call.ConnectOpts, onResponse func(*sip.Response) error) (*diago.DialogClientSession, error) {
-	uri, opts, err := h.target(prefix, rest, opts)
+	uri, opts, err := h.target(ctx, prefix, rest, opts)
 	if err != nil {
 		return nil, err
 	}

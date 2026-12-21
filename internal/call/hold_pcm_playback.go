@@ -83,21 +83,21 @@ func withLeadIn(samples []int16) []int16 {
 	return append(make([]int16, silence, silence+len(samples)), samples...)
 }
 
-// playlistSource plays the tracks in order and starts over after the last one
-// (REQ-HOLD-2). It ends only when none of the tracks can be read.
-func playlistSource(tracks []string, log *slog.Logger) pcmSource {
-	next := 0
+// playlistSource plays the tracks in order, or in random order, and starts over after
+// the last one (REQ-HOLD-2). It ends only when none of the tracks can be read.
+func playlistSource(tracks []string, random bool, log *slog.Logger) pcmSource {
+	next := trackOrder(tracks, random)
 	cur := clipSource(nil)
 	return func(n int) []int16 {
 		for tried := 0; ; tried++ {
 			if frame := cur(n); frame != nil {
 				return frame
 			}
-			if tried >= len(tracks) {
+			// Two rounds: a new random round may start with the unreadable ones again.
+			if tried >= 2*len(tracks) {
 				return nil
 			}
-			path := tracks[next%len(tracks)]
-			next++
+			path := next()
 			samples, err := loadAudio8k(path)
 			if err != nil {
 				if log != nil {
@@ -197,12 +197,13 @@ func runPCMCodecMOHLoop(
 	callDone context.Context,
 	sess diago.DialogSession,
 	tracks []string,
+	random bool,
 	fallback tones.Tone,
 	log *slog.Logger,
 	bytesSent *atomic.Int64,
 ) {
 	defer recoverHoldPlayback("pcm_moh", log)
-	if !playPCM(ctx, callDone, sess, playlistSource(tracks, log), log, bytesSent) {
+	if !playPCM(ctx, callDone, sess, playlistSource(tracks, random, log), log, bytesSent) {
 		return
 	}
 	if len(fallback.Frequencies) == 0 {

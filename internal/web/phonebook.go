@@ -215,7 +215,7 @@ func (s *Server) handlePhonebook(w http.ResponseWriter, r *http.Request) {
 				field("Number", fmt.Sprintf(`<input name="number" placeholder="101 or 302@host" required%s>`, valAttr(numberVal)))+
 				field("Label", fmt.Sprintf(`<input name="label" placeholder="label (optional)"%s>`, valAttr(labelVal)))+
 				editFormActions(editing != nil, "/phonebook",
-					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" entry"))),
+					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "entry")))),
 		)))
 	s.render(w, r, content)
 }

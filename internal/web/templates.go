@@ -10,53 +10,44 @@ const layout = `<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f1419">
+{{LOOK}}
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="VoIP PBX">
 <title>VoIP PBX {{VERSION}}</title>` + iconHeadHTML + `
 {{EXTRA_HEAD}}
 <style>` + themeCSS + `</style>
 </head><body>
-<div class="app-shell">
-<header class="topbar">
-  <div class="topbar-left">
-    <div class="topbar-brand">
-      <img class="brand-icon" src="/web/logo.svg" width="32" height="32" alt="">
-      <div>
-        <h1>VoIP PBX</h1>
-        <p class="sub">Control panel · {{VERSION}}</p>
-      </div>
-    </div>
+<header class="topbar"><div class="topbar-inner">
+  <div class="topbar-brand">
+    <img class="brand-icon" src="/web/logo.svg" width="34" height="34" alt="">
+    <div><strong>VoIP PBX</strong><span class="sub">{{VERSION}}</span></div>
   </div>
-  <div class="topbar-right">
-    <div class="topbar-nav">
-      <a href="/">Dashboard</a>
-      <a href="/status">Status</a>
-      <a href="/extensions">Extensions</a>
-      <a href="/hunt">Hunt</a>
-      <a href="/conferences">Conferences</a>
-      <a href="/paging">Paging</a>
-      <a href="/phonebook">Phonebook</a>
-      <a href="/trunks">Trunks</a>
-      {{ADMIN_NAV}}
-      <form class="topbar-logout" method="post" action="/logout"><button type="submit" class="btn-signout">Sign out</button></form>
-    </div>
-  </div>
-</header>
+  <nav class="topbar-nav" aria-label="Main">
+    <a href="/">Dashboard</a>
+    <a href="/status">Status</a>
+    <a href="/extensions">Extensions</a>
+    <a href="/hunt">Hunt</a>
+    <a href="/conferences">Conferences</a>
+    <a href="/paging">Paging</a>
+    <a href="/phonebook">Phonebook</a>
+    <a href="/trunks">Trunks</a>
+    {{ADMIN_NAV}}
+    <a href="/settings">Settings</a>
+  </nav>
+  {{MODE}}
+  <form class="topbar-logout" method="post" action="/logout"><button type="submit" class="btn-signout">Sign out</button></form>
+</div></header>
 <main class="page">
 {{CONTENT}}
 </main>
-</div>
 </body></html>`
 
 const loginPage = `<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f1419">
+{{LOOK}}
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="VoIP PBX">
 <title>VoIP PBX — Sign in</title>` + iconHeadHTML + `
 <style>` + loginCSS + `</style>

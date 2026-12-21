@@ -4,7 +4,9 @@ import (
 	"sort"
 
 	"github.com/sappsys/VoIP_Server/internal/call"
+	"github.com/sappsys/VoIP_Server/internal/registrar"
 	"github.com/sappsys/VoIP_Server/internal/store"
+	"github.com/sappsys/VoIP_Server/internal/trunk"
 )
 
 // ExtensionStatus is live state for one extension.
@@ -26,6 +28,21 @@ type StatusReport struct {
 	BridgedCalls    []call.CallSnapshot
 	Connecting      []call.Session
 	ParkedSlots     []string
+	// Registrations are the live phone bindings, one per registered line.
+	Registrations []registrar.Registration
+	// Trunks are all configured trunks with their keepalive state.
+	Trunks []trunk.Status
+}
+
+// TrunksConnected counts trunks that are registered or answer keepalives.
+func (r StatusReport) TrunksConnected() int {
+	n := 0
+	for _, t := range r.Trunks {
+		if t.Connected() {
+			n++
+		}
+	}
+	return n
 }
 
 // Status builds a live snapshot of registrations, calls, and park slots.
@@ -67,6 +84,8 @@ func (s *Server) Status() StatusReport {
 		BridgedCalls:    bridged,
 		Connecting:      s.calls.ActiveSessions(),
 		ParkedSlots:     s.park.Slots(),
+		Registrations:   s.reg.Registrations(),
+		Trunks:          s.trunk.Status(),
 	}
 }
 

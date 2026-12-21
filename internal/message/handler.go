@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/emiago/diago"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/sappsys/VoIP_Server/internal/config"
@@ -138,7 +139,7 @@ func (h *Handler) handleMessage(req *sip.Request, tx sip.ServerTransaction) {
 	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
 	defer cancel()
 
-	res, err := client.Do(ctx, out)
+	res, err := diago.ClientDo(ctx, client, out)
 	if err != nil {
 		h.log.Warn("message relay failed", "from", from, "to", target, "dest", dest, "error", err)
 		code, reason := sip.StatusServiceUnavailable, "Service Unavailable"
@@ -294,7 +295,7 @@ func (h *Handler) relayStored(msg store.OfflineMessage) (delivered, reachable bo
 
 	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
 	defer cancel()
-	res, err := client.Do(ctx, req)
+	res, err := diago.ClientDo(ctx, client, req)
 	if err != nil {
 		return false, false
 	}

@@ -1,0 +1,470 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"html"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sappsys/VoIP_Server/internal/config"
+	"github.com/sappsys/VoIP_Server/internal/pbx"
+	"github.com/sappsys/VoIP_Server/internal/store"
+	"github.com/sappsys/VoIP_Server/internal/trunk"
+)
+
+func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
+	cfg := s.config()
+	routes, _ := s.store.ListTrunkRoutes()
+	routeMap := map[int]store.TrunkRoute{}
+	for _, rt := range routes {
+		routeMap[rt.TrunkID] = rt
+	}
+	admin := s.isAdmin(r)
+	var editing *config.TrunkConfig
+	if id, err := strconv.Atoi(r.URL.Query().Get("edit")); err == nil {
+		if t, ok := cfg.TrunkByIDAny(id); ok && t.Editable() {
+			editing = &t
+		}
+	}
+
+	var rows string
+	cols := 12
+	for _, t := range cfg.Trunks {
+		rt := routeMap[t.ID]
+		if rt.RouteType == "" {
+			rt.RouteType = "all"
+		}
+		if rt.RouteType == "all" {
+			rt.RouteTarget = ""
+		}
+		actions := ""
+		if admin {
+			actions = "<td></td>" // config.toml trunks are changed in the file
+		}
+		if t.Editable() && admin {
+			actions = "<td>" + rowActions(
+				editLink(fmt.Sprintf("/trunks?edit=%d", t.ID)),
+				deleteForm("/trunks/delete", "id", strconv.Itoa(t.ID)),
+			) + "</td>"
+		}
+		rows += fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="cell-detail">%s</td>%s</tr>`,
+			t.ID, html.EscapeString(t.Name), html.EscapeString(t.Prefix), html.EscapeString(t.Server),
+			html.EscapeString(strings.ToUpper(t.Transport)), yesNo(t.Registers()), html.EscapeString(keepaliveLabel(t)), yesNo(t.Enabled),
+			html.EscapeString(rt.RouteType), html.EscapeString(rt.RouteTarget), html.EscapeString(t.SourceLabel()), actions)
+		if admin {
+			rows += fmt.Sprintf(`<tr class="subform-row"><td colspan="%d"><form class="inline-form-row" method="post" action="/trunks/route">
+<input type="hidden" name="trunk_id" value="%d">
+<select name="route_type"><option value="all" %s>All extensions</option>
+<option value="extension" %s>Extension</option><option value="group" %s>Hunt group</option></select>
+<input class="route-target" name="route_target" value="%s" placeholder="101 or 500"><button type="submit" class="btn-secondary btn-sm">Save route</button></form></td></tr>`,
+				cols, t.ID, sel(rt.RouteType, "all"), sel(rt.RouteType, "extension"), sel(rt.RouteType, "group"), html.EscapeString(rt.RouteTarget))
+		}
+	}
+	table := emptyState("No trunks yet.")
+	if rows != "" {
+		headers := th("ID", "Name", "Prefix", "Server", "Transport", "Registers", "Keepalive", "Enabled", "Inbound route", "Target", "Defined in")
+		if admin {
+			headers += th("Actions")
+		}
+		table = dataTable(headers, rows)
+	}
+	content := pageHeader("Trunks", "Trunks added here are stored in the trunks directory; trunks in <code>config.toml</code> are shown but changed only there. Set each trunk's inbound routing below it.") +
+		panel("Trunks", table) +
+		adminOnly(admin, trunkForm(editing))
+	s.render(w, r, content)
+}
+
+func trunkForm(editing *config.TrunkConfig) string {
+	// New trunks register: that is how the provider learns where to send calls.
+	t := config.TrunkConfig{Transport: "udp", Register: true, Keepalive: "options", Enabled: true}
+	if editing != nil {
+		t = *editing
+	}
+	passPlaceholder := "password"
+	hidden := ""
+	if editing != nil {
+		passPlaceholder = "Leave blank to keep current password"
+		hidden = hiddenField("id", strconv.Itoa(t.ID))
+	}
+	ping := ""
+	if editing != nil && t.KeepaliveSeconds > 0 {
+		ping = strconv.Itoa(int(t.KeepaliveSeconds))
+	}
+	expiry := ""
+	if editing != nil && t.RegisterExpirySeconds > 0 {
+		expiry = strconv.Itoa(t.RegisterExpirySeconds)
+	}
+	mode, _ := config.NormalizeTrunkKeepalive(t.Keepalive)
+	if mode == "register" {
+		mode = "options"
+	}
+	opt := func(cur, v, label string) string {
+		return fmt.Sprintf(`<option value="%s"%s>%s</option>`, v, selectedAttr(cur == v), label)
+	}
+	return editPanel(editPanelTitle(editing != nil, "Add trunk", "Edit trunk"), formPost("/trunks/save",
+		hidden+
+			field("Name", fmt.Sprintf(`<input name="name" placeholder="Provider" required%s>`, valAttr(t.Name)))+
+			field("Dial prefix", fmt.Sprintf(`<input name="prefix" placeholder="9" required pattern="[0-9*#]+"%s>`, valAttr(t.Prefix)))+
+			field("Server", fmt.Sprintf(`<input name="server" placeholder="sip.provider.com or 203.0.113.5:5060" required%s>`, valAttr(t.Server)))+
+			field("Transport", `<select name="transport">`+opt(t.Transport, "udp", "UDP")+opt(t.Transport, "tcp", "TCP")+`</select>`)+
+			field("Username", fmt.Sprintf(`<input name="username" placeholder="account (optional)" autocomplete="off"%s>`, valAttr(t.Username)))+
+			field("Password", fmt.Sprintf(`<input name="password" type="password" placeholder="%s" autocomplete="new-password">`, html.EscapeString(passPlaceholder)))+
+			checkField("Register with the provider (needed to receive calls; needs a username)", fmt.Sprintf(`<input type="checkbox" name="register" value="1"%s>`, checkedAttr(t.Registers())))+
+			field("Keepalive", `<select name="keepalive">`+
+				opt(mode, "options", "OPTIONS ping (checks the provider, keeps NAT open)")+
+				opt(mode, "off", "Off")+`</select>`)+
+			field("Keepalive interval (s)", fmt.Sprintf(`<input name="keepalive_seconds" placeholder="default"%s>`, valAttr(ping)))+
+			field("Register expiry (s)", fmt.Sprintf(`<input name="register_expiry_seconds" placeholder="3600"%s>`, valAttr(expiry)))+
+			field("Inbound hosts", fmt.Sprintf(`<input name="inbound_hosts" placeholder="other addresses the provider calls from, e.g. 198.51.100.0/24"%s>`, valAttr(strings.Join(t.InboundHosts, ", "))))+
+			checkField("Enabled", fmt.Sprintf(`<input type="checkbox" name="enabled" value="1"%s>`, checkedAttr(t.Enabled)))+
+			editFormActions(editing != nil, "/trunks",
+				fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "trunk")))),
+	))
+}
+
+// optionalSeconds reads a form number; blank is 0 (use the default).
+func optionalSeconds(r *http.Request, name, what string) (int, error) {
+	v := strings.TrimSpace(r.FormValue(name))
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a whole number of seconds above 0, or blank for the default", what)
+	}
+	return n, nil
+}
+
+func (s *Server) handleTrunkSave(w http.ResponseWriter, r *http.Request) {
+	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
+		return
+	}
+	cfg := s.config()
+	t := config.TrunkConfig{
+		Name:         strings.TrimSpace(r.FormValue("name")),
+		Prefix:       strings.TrimSpace(r.FormValue("prefix")),
+		Server:       strings.TrimSpace(r.FormValue("server")),
+		Transport:    r.FormValue("transport"),
+		Username:     strings.TrimSpace(r.FormValue("username")),
+		Password:     r.FormValue("password"),
+		Register:     r.FormValue("register") == "1",
+		Keepalive:    r.FormValue("keepalive"),
+		InboundHosts: config.ParseInboundHosts(r.FormValue("inbound_hosts")),
+		Enabled:      r.FormValue("enabled") == "1",
+	}
+	var old *config.TrunkConfig
+	if v := r.FormValue("id"); v != "" {
+		id, err := strconv.Atoi(v)
+		prev, ok := cfg.TrunkByIDAny(id)
+		if err != nil || !ok {
+			s.saved(w, r, errors.New("that trunk no longer exists"), "")
+			return
+		}
+		if !prev.Editable() {
+			s.saved(w, r, errors.New("this trunk is defined in config.toml; change it there"), "")
+			return
+		}
+		old, t.ID = &prev, id
+		if t.Password == "" {
+			t.Password = prev.Password
+		}
+	} else {
+		t.ID = cfg.NextTrunkID()
+	}
+	if err := validateTrunkForm(t); err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	ping, err := optionalSeconds(r, "keepalive_seconds", "Keepalive interval")
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	t.KeepaliveSeconds = config.Seconds(ping)
+	if t.RegisterExpirySeconds, err = optionalSeconds(r, "register_expiry_seconds", "Register expiry"); err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	if _, err := cfg.WithTrunk(t); err != nil { // same checks as config.toml
+		s.saved(w, r, err, "")
+		return
+	}
+	dir := s.trunksDir()
+	if err := config.SaveTrunkFile(dir, t); err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	if err := s.reload(); err != nil { // put the old file back
+		if old != nil {
+			_ = config.SaveTrunkFile(dir, *old)
+		} else {
+			_ = config.DeleteTrunkFile(dir, t.ID)
+		}
+		s.saved(w, r, err, "")
+		return
+	}
+	if s.log != nil {
+		s.log.Info("trunk saved", "id", t.ID, "name", t.Name, "by", s.userName(r))
+	}
+	s.saved(w, r, nil, "/trunks")
+}
+
+func validateTrunkForm(t config.TrunkConfig) error {
+	switch {
+	case t.Name == "":
+		return errors.New("enter a name for the trunk")
+	case t.Prefix == "" || strings.Trim(t.Prefix, "0123456789*#") != "":
+		return errors.New("the dial prefix must be digits (and * or #), e.g. 9")
+	case t.Server == "" || strings.ContainsAny(t.Server, " /@"):
+		return errors.New("enter the provider's server as host or host:port")
+	case t.Transport != "udp" && t.Transport != "tcp":
+		return errors.New("transport must be UDP or TCP")
+	}
+	return nil
+}
+
+func (s *Server) handleTrunkDelete(w http.ResponseWriter, r *http.Request) {
+	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
+		return
+	}
+	cfg := s.config()
+	id, err := strconv.Atoi(r.FormValue("id"))
+	t, ok := cfg.TrunkByIDAny(id)
+	if err != nil || !ok {
+		s.saved(w, r, errors.New("that trunk no longer exists"), "")
+		return
+	}
+	if !t.Editable() {
+		s.saved(w, r, errors.New("this trunk is defined in config.toml; remove it there"), "")
+		return
+	}
+	if err := config.DeleteTrunkFile(s.trunksDir(), id); err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	if err := s.reload(); err != nil {
+		_ = config.SaveTrunkFile(s.trunksDir(), t)
+		s.saved(w, r, err, "")
+		return
+	}
+	if err := s.store.DeleteTrunkRoute(id); err != nil && s.log != nil {
+		s.log.Warn("delete trunk route", "id", id, "error", err)
+	}
+	if s.log != nil {
+		s.log.Info("trunk deleted", "id", id, "name", t.Name, "by", s.userName(r))
+	}
+	s.saved(w, r, nil, "/trunks")
+}
+
+// --- status tables shared by the dashboard and the status page ---
+
+func trunkStateBadge(st trunk.Status) string {
+	switch st.State {
+	case trunk.StateRegistered, trunk.StateReachable:
+		return badge("badge-online", st.State)
+	case trunk.StateUnreachable, trunk.StateRegisterFailed:
+		return badge("badge-error", st.State)
+	case trunk.StateChecking:
+		return badge("badge-warn", st.State)
+	}
+	return badge("badge-offline", st.State)
+}
+
+// clock shows a time of day with how long ago it was; "—" for none.
+func clock(t time.Time, now time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return fmt.Sprintf("%s (%s ago)", t.Format("15:04:05"), shortDuration(now.Sub(t)))
+}
+
+func shortDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+func trunkStatusTable(report pbx.StatusReport, now time.Time) string {
+	if len(report.Trunks) == 0 {
+		return emptyState(`No trunks configured. Add one on the <a href="/trunks">Trunks</a> tab.`)
+	}
+	var rows strings.Builder
+	for _, t := range report.Trunks {
+		calls := 0
+		for _, c := range report.BridgedCalls {
+			if c.Trunk == t.Name {
+				calls++
+			}
+		}
+		rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td class="cell-detail">%s</td></tr>`,
+			html.EscapeString(t.Name), html.EscapeString(t.Prefix), html.EscapeString(t.Server),
+			html.EscapeString(strings.ToUpper(t.Transport)), yesNo(t.Register), html.EscapeString(t.Keepalive),
+			trunkStateBadge(t), html.EscapeString(clock(t.Since, now)), html.EscapeString(clock(t.LastCheck, now)),
+			calls, html.EscapeString(t.Detail)))
+	}
+	return dataTable(th("Trunk", "Prefix", "Server", "Transport", "Registers", "Keepalive", "State", "Since", "Last check", "Calls", "Detail"), rows.String())
+}
+
+// extensionLinesTable shows one line per configured extension with the phone
+// that is registered for it.
+func extensionLinesTable(report pbx.StatusReport, now time.Time) string {
+	if len(report.Extensions) == 0 {
+		return emptyState(`No extensions configured. Add one on the <a href="/extensions">Extensions</a> tab.`)
+	}
+	lines := map[string][]int{}
+	for i, reg := range report.Registrations {
+		lines[reg.Extension] = append(lines[reg.Extension], i)
+	}
+	var rows strings.Builder
+	for _, e := range report.Extensions {
+		state := badge("badge-offline", "offline")
+		contact, transport, source, device, since, expires := "—", "—", "—", "—", "—", "—"
+		if idx := lines[e.Extension]; len(idx) > 0 {
+			reg := report.Registrations[idx[len(idx)-1]] // the newest line
+			state = badge("badge-online", "registered")
+			if reg.Unreachable {
+				state = badge("badge-warn", "not answering")
+			}
+			contact, transport, source = reg.Contact, reg.Transport, reg.Source
+			if reg.UserAgent != "" {
+				device = reg.UserAgent
+			}
+			if !reg.Since.IsZero() {
+				since = clock(reg.Since, now)
+			} else {
+				since = "before restart"
+			}
+			expires = "in " + shortDuration(reg.Expires.Sub(now))
+			if n := len(idx) - 1; n > 0 {
+				contact += fmt.Sprintf(" (+%d more)", n)
+			}
+		}
+		with := e.InCallWith
+		if with == "" {
+			with = "—"
+		}
+		dnd := ""
+		if e.DND {
+			dnd = " " + badge("badge-warn", "dnd")
+		}
+		rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s%s</td><td>%s</td><td>%s</td><td>%s</td><td class="cell-detail">%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td></tr>`,
+			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName), state, dnd,
+			html.EscapeString(contact), html.EscapeString(transport), html.EscapeString(source),
+			html.EscapeString(device), html.EscapeString(since), html.EscapeString(expires),
+			e.ActiveCalls, html.EscapeString(with)))
+	}
+	return dataTable(th("Ext", "Name", "State", "Line (contact)", "Transport", "From", "Device", "Registered", "Expires", "Calls", "In call with"), rows.String())
+}
+
+// trunkCallsPanel lists calls over trunks now, then the latest ones logged.
+func trunkCallsPanel(report pbx.StatusReport, log []store.CallLogEntry, now time.Time) string {
+	var b strings.Builder
+	var active strings.Builder
+	for _, c := range report.BridgedCalls {
+		if c.Trunk == "" {
+			continue
+		}
+		state := "connected"
+		switch {
+		case c.Parked:
+			state = "parked"
+		case c.HoldActive:
+			state = "on hold"
+		}
+		dur := "—"
+		if !c.Since.IsZero() {
+			dur = shortDuration(now.Sub(c.Since))
+		}
+		active.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(c.Trunk), html.EscapeString(c.CallerExt), html.EscapeString(c.CalleeExt), state, dur))
+	}
+	b.WriteString(`<h3>Now</h3>`)
+	if active.Len() == 0 {
+		b.WriteString(emptyState("No calls over trunks right now."))
+	} else {
+		b.WriteString(dataTable(th("Trunk", "Caller", "Callee", "State", "Duration"), active.String()))
+	}
+	var recent strings.Builder
+	n := 0
+	for _, e := range log {
+		if e.Direction != "inbound-trunk" && e.Direction != "outbound-trunk" {
+			continue
+		}
+		if n++; n > 20 {
+			break
+		}
+		name := e.TrunkName
+		if name == "" {
+			name = e.TrunkPrefix
+		}
+		recent.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(e.StartedAt.Local().Format("2006-01-02 15:04:05")), html.EscapeString(name),
+			html.EscapeString(strings.TrimSuffix(e.Direction, "-trunk")), html.EscapeString(e.Caller), html.EscapeString(e.Callee)))
+	}
+	b.WriteString(`<h3>Recent</h3>`)
+	if recent.Len() == 0 {
+		b.WriteString(emptyState("No trunk calls logged yet."))
+	} else {
+		b.WriteString(dataTable(th("Time", "Trunk", "Direction", "Caller", "Callee"), recent.String()))
+	}
+	return panel("Trunk calls", b.String())
+}
+
+// trunksDir is where trunk files are written: the directory the loaded
+// configuration names, else "trunks" next to config.toml.
+func (s *Server) trunksDir() string {
+	if d := s.config().TrunksDir(); d != "" {
+		return d
+	}
+	d := s.config().Paths.TrunksDir
+	if d == "" {
+		d = "trunks"
+	}
+	if !filepath.IsAbs(d) {
+		d = filepath.Join(filepath.Dir(s.cfgPath), d)
+	}
+	return d
+}
+
+// statusReport is the PBX's live state; empty when there is no PBX (tests).
+func (s *Server) statusReport() pbx.StatusReport {
+	if s.pbx == nil {
+		return pbx.StatusReport{}
+	}
+	return s.pbx.Status()
+}
+
+func (s *Server) userName(r *http.Request) string {
+	if u := s.currentUser(r); u != nil {
+		return u.Username
+	}
+	return ""
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+// keepaliveLabel describes a trunk's OPTIONS ping.
+func keepaliveLabel(t config.TrunkConfig) string {
+	if !t.Pings() {
+		return "off"
+	}
+	return fmt.Sprintf("OPTIONS every %ds", int(t.KeepaliveInterval().Seconds()))
+}

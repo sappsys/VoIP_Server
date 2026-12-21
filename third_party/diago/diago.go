@@ -308,6 +308,7 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 		// TODO authentication
 		dWrap := &DialogServerSession{
 			DialogServerSession: dialog,
+			ua:                  &dialogUA, // VoIP_Server patch
 			// TODO we may actually just build media session with this conf here
 			mediaConf: MediaConfig{
 				Codecs:     dg.mediaConf.Codecs,

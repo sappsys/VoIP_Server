@@ -94,6 +94,8 @@ func (s *Server) identify(ctx context.Context, in *diago.DialogServerSession) ca
 	}
 	if t := s.trunk.ForSource(ctx, source); t != nil {
 		c.ext, c.trunk = false, t
+		// Without this the provider's ACK, BYE and audio go to a private address.
+		in.SetAdvertisedAddress(s.trunk.Advertised(t.ID))
 	}
 	if c.trunk != nil && c.number == "" {
 		c.number = "anonymous"
@@ -176,6 +178,9 @@ func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c
 	opts := s.connectOpts(c.number, dial)
 	opts.CallerName = c.name
 	opts.Headers = call.OutboundHeaders(c.name, c.number, opts.ExternalIP)
+	if c.trunk != nil {
+		opts.Trunk = c.trunk.Name
+	}
 
 	if c.ext {
 		if err := s.store.SetLastDialed(c.number, dial); err != nil {
@@ -247,6 +252,7 @@ func (s *Server) inboundTrunk(ctx context.Context, in *diago.DialogServerSession
 	opts := s.connectOpts(c.number, target)
 	opts.CallerName = c.name
 	opts.Headers = call.OutboundHeaders(c.name, c.number, opts.ExternalIP)
+	opts.Trunk = c.trunk.Name
 	// What an extension has to dial to call back.
 	callback := c.trunk.Prefix + c.number
 

@@ -41,7 +41,7 @@ func TestREQ_HOLD_PlaylistOrder(t *testing.T) {
 	if err := os.WriteFile(broken, []byte("not audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	src := playlistSource([]string{a, broken, b}, nil)
+	src := playlistSource([]string{a, broken, b}, false, nil)
 	for i, want := range []int16{1000, 1000, 2000, 1000, 1000, 2000} {
 		f := src(160)
 		if f == nil {
@@ -51,7 +51,7 @@ func TestREQ_HOLD_PlaylistOrder(t *testing.T) {
 			t.Errorf("frame %d: sample %d, want %d", i, got, want)
 		}
 	}
-	if playlistSource([]string{broken}, nil)(160) != nil {
+	if playlistSource([]string{broken}, false, nil)(160) != nil {
 		t.Error("a playlist without usable track must end, so that the tone takes over")
 	}
 }

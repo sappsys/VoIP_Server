@@ -126,11 +126,13 @@ func (p *holdPlayer) startMOH(
 		return p.startToneLoop(ctx, callDone, fallbackMOHTone(profile), log, sess, create)
 	}
 
+	_, random, _ := MOHPlaylist(mohDir) // MOHTracks has reported any error
+
 	if sess != nil && holdMediaViaPCMCodec(sess) {
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
-			runPCMCodecMOHLoop(ctx, callDone, sess, tracks, fallbackMOHTone(profile), log, &p.mohBytes)
+			runPCMCodecMOHLoop(ctx, callDone, sess, tracks, random, fallbackMOHTone(profile), log, &p.mohBytes)
 		}()
 		return true
 	}
@@ -157,17 +159,17 @@ func (p *holdPlayer) startMOH(
 		defer p.wg.Done()
 		defer recoverHoldPlayback("moh", log)
 		tone := fallbackMOHTone(profile)
+		next := trackOrder(tracks, random)
 		for {
-			for _, path := range tracks {
-				if playWavControlled(ctx, callDone, &pb, path, log, &p.mohBytes) {
-					continue
-				}
-				if log != nil {
-					log.Debug("moh wav failed, falling back to generated tone", "path", path)
-				}
-				playToneControlled(ctx, callDone, &pb, tone, log, &p.mohBytes)
-				return
+			path := next()
+			if playWavControlled(ctx, callDone, &pb, path, log, &p.mohBytes) {
+				continue
 			}
+			if log != nil {
+				log.Debug("moh wav failed, falling back to generated tone", "path", path)
+			}
+			playToneControlled(ctx, callDone, &pb, tone, log, &p.mohBytes)
+			return
 		}
 	}()
 	return true

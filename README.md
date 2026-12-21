@@ -1,6 +1,6 @@
 # VoIP PBX Server
 
-**Version: v0.2.2beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
+**Version: v0.2.3beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Go SIP PBX using [sipgo](https://github.com/emiago/sipgo) and [diago](https://github.com/emiago/diago).
 
@@ -17,13 +17,14 @@ Repository: [sappsys/VoIP_Server](https://github.com/sappsys/VoIP_Server)
 - Call waiting and per-extension simultaneous call limits
 - Hunt groups 500–599 (simultaneous / sequential) — web UI + SQLite
 - Conferences 600–699 with PIN IVR (PIN optional) and audio mixing — web UI + SQLite
-- SIP trunks in `config.toml` (prefix 90–99 outbound); inbound routing via web UI
+- SIP trunks (prefix 90–99 outbound) — add, edit and delete them in the web UI, or write them in `config.toml`; inbound routing via web UI
 - Paging `*80`–`*99` — unicast intercom (default) or multicast per group
 - Hold with music-on-hold (WAV loop), blind transfer (SIP REFER, or hang up after dialling the target), attended transfer
 - H.264 video passthrough between two extensions that both have `video_enabled`
 - Configurable star codes — redial, call return, transfer, park, DND (see below)
 - Remote phonebook (Yealink/Grandstream XML) — web UI to manage, served at `/phonebook/directory.xml`
-- **Status page** — live extensions, active calls, call audit log (internal + trunk in/out), auto-refreshes every 5s
+- **Dashboard** — extensions and trunks configured/registered, one line per trunk (state, last check) and per extension (registered line: contact, transport, device, expiry); refreshes every 5s
+- **Status page** — the same trunk and extension lines, active calls, calls over trunks (now and recent), call audit log (internal + trunk in/out), auto-refreshes every 5s
 - Web admin (default login `admin` / `admin`)
 
 See [OPERATIONS.md](OPERATIONS.md) for star codes, Yealink setup, and troubleshooting.
@@ -45,7 +46,7 @@ platform in `bin/` and creates a `./voip-server` symlink pointing at it.
 | SIP | UDP `0.0.0.0:5060` |
 | Web UI | `http://localhost:7030` |
 
-Music on hold is **not bundled** in this repo. After install, add your own royalty-cleared `.wav` files under `assets/moh/` (see [assets/moh/README.md](assets/moh/README.md)). Tracks play in alphanumeric filename order and loop. Use 8 kHz mono WAV for best phone compatibility.
+Music on hold is **not bundled** in this repo. After install, add your own royalty-cleared `.wav` files under `assets/moh/` (see [assets/moh/README.md](assets/moh/README.md)). You can also upload them on the web UI's Settings page (admins) and choose there which play and in what order, or in random order. Without such a playlist all tracks play in alphanumeric filename order. They loop. Use 8 kHz mono WAV for best phone compatibility.
 
 ## Numbering plan
 
@@ -113,7 +114,25 @@ Values may be written with or without `*`. Codes must be unique. Reload via web 
 
 ### Trunks
 
-Outbound: prefix `90`–`99` in `config.toml` `[[trunks]]`. Inbound routing: web UI → Trunks page → SQLite.
+Add trunks on the web UI's **Trunks** page (name, dial prefix `90`–`99`, server, transport, account,
+register, keepalive). Registering and the keepalive are separate settings:
+
+- **Register** (`register = true`) sends SIP REGISTER to the provider: that is how it learns where to
+  send the account's calls, so a trunk must register to receive calls (unless the provider is set up
+  to send calls to a fixed address). "Enabled" alone only lets the trunk be used.
+- **Keepalive** (`keepalive = "options"` or `"off"`) pings the provider with OPTIONS every
+  `keepalive_seconds`. It shows whether the provider answers, and keeps a NAT router's mapping open
+  between registrations (a REGISTER refresh comes only about every 45 minutes).
+
+New trunks do both. An old `keepalive = "register"` still works and means both. Each is stored in its own file in the trunks directory (`paths.trunks_dir`, default `trunks/`
+next to `config.toml`; the files hold the provider password and are not world-readable). Trunks can
+also be written in `config.toml` as `[[trunks]]`; those are shown on the page but changed only in the
+file. Inbound routing for every trunk: web UI → Trunks page → SQLite.
+
+The dashboard and the status page show each trunk's state: `registered` (registration accepted by the
+provider), `reachable` (not registering; provider answers the keepalive), `unreachable` / `register failed`,
+`checking`, `not monitored` (neither registering nor keepalive) or `disabled`. "Trunks connected" counts the registered and
+reachable ones.
 
 Calls count as trunk calls when they come from the trunk's `server`, or from a host, address or
 network listed in its `inbound_hosts` (for providers that send calls from other addresses).

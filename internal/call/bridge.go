@@ -60,13 +60,15 @@ type ConnectOpts struct {
 	ExternalIP         string
 	CallerExt          string
 	CalleeExt          string
-	CallerName         string // display name in the From header
-	FromUser           string // From user if it is not CallerExt (trunk account)
-	FromHost           string // From host if it is not ExternalIP (trunk server)
-	DialDestination    string // host:port for outbound INVITE (from registration)
-	DialTransport      string // udp/tcp from registration contact
-	DialTimeoutSeconds int    // how long a phone may not respond at all (0 = 15s)
-	RingTimeoutSeconds int    // ringback duration before busy (0 = 30s)
+	CallerName         string                  // display name in the From header
+	FromUser           string                  // From user if it is not CallerExt (trunk account)
+	FromHost           string                  // From host if it is not ExternalIP (trunk server)
+	Trunk              string                  // name of the trunk the call goes over, for status pages
+	DialDestination    string                  // host:port for outbound INVITE (from registration)
+	DialTransport      string                  // udp/tcp from registration contact
+	Advertise          diago.AdvertisedAddress // where the called side reaches us, if not ExternalIP
+	DialTimeoutSeconds int                     // how long a phone may not respond at all (0 = 15s)
+	RingTimeoutSeconds int                     // ringback duration before busy (0 = 30s)
 }
 
 // Connect dials the callee, answers the caller, optionally relays video, and
@@ -124,6 +126,8 @@ func (b *BridgePair) Join(ctx context.Context, in *diago.DialogServerSession, ou
 		SessionID: in.ID,
 		CallerExt: opts.CallerExt,
 		CalleeExt: opts.CalleeExt,
+		Trunk:     opts.Trunk,
+		Since:     time.Now(),
 		In:        in,
 		Out:       out,
 	}
@@ -137,9 +141,21 @@ func (b *BridgePair) Join(ctx context.Context, in *diago.DialogServerSession, ou
 	}
 	EnsureClientDTMFCodec(out)
 
-	if err := AnswerSessionOptions(in, diago.AnswerOptions{
+	// Answering waits for the caller's ACK. If the callee hangs up meanwhile, the
+	// caller has to be told; nothing supervises the call yet.
+	answering, answerDone := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-legDone(out):
+			endLeg(in, b.Log)
+		case <-answering.Done():
+		}
+	}()
+	err := AnswerSessionOptions(in, diago.AnswerOptions{
 		OnMediaUpdate: hc.onInboundMediaUpdate,
-	}); err != nil {
+	})
+	answerDone()
+	if err != nil {
 		endLeg(out, b.Log)
 		return err
 	}

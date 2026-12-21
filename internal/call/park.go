@@ -13,6 +13,7 @@ type ParkedCall struct {
 	Held      Leg
 	HeldExt   string
 	SessionID string
+	Trunk     string // trunk of the parked party's leg, if any
 
 	onEnd func() // runs once, when the parked party or the retrieved call is gone
 	once  sync.Once

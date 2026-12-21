@@ -16,11 +16,13 @@ type Layout struct {
 	DatabasePath  string
 	MOHDir        string
 	PhonebookDir  string
+	TrunksDir     string
 	ConfigRel     string // path in archive, e.g. config.toml
 	DatabaseRel   string // e.g. data/pbx.db
 	ExtensionsRel string // e.g. extensions
 	MOHRel        string // e.g. assets/moh
 	PhonebookRel  string // e.g. phonebook
+	TrunksRel     string // e.g. trunks
 }
 
 // LayoutFrom resolves paths relative to the directory containing config.toml.
@@ -52,8 +54,19 @@ func LayoutFrom(cfgDir, cfgPath string, cfg *config.Config) Layout {
 		pbDir = filepath.Join(cfgDir, pbDir)
 	}
 
+	trunksRelCfg := cfg.Paths.TrunksDir
+	if trunksRelCfg == "" {
+		trunksRelCfg = "trunks"
+	}
+	trunksDir := trunksRelCfg
+	if !filepath.IsAbs(trunksDir) {
+		trunksDir = filepath.Join(cfgDir, trunksDir)
+	}
+
 	return Layout{
 		CfgDir:        cfgDir,
+		TrunksDir:     trunksDir,
+		TrunksRel:     rel(trunksRelCfg),
 		ConfigPath:    cfgPath,
 		ExtensionsDir: extDir,
 		DatabasePath:  dbPath,

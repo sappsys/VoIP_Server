@@ -14,7 +14,8 @@ import (
 
 // InviteContact places an outbound INVITE using the registered contact destination.
 // noResponse limits how long a phone may stay completely silent (0 = DialTimeout).
-func InviteContact(ctx context.Context, dg *diago.Diago, recipient sip.Uri, destination, transport string, noResponse time.Duration, opts diago.InviteOptions, onMediaUpdate func(*diago.DialogMedia)) (*diago.DialogClientSession, error) {
+// advertise is where the called side reaches the PBX, if not the usual address.
+func InviteContact(ctx context.Context, dg *diago.Diago, recipient sip.Uri, destination, transport string, noResponse time.Duration, advertise diago.AdvertisedAddress, opts diago.InviteOptions, onMediaUpdate func(*diago.DialogMedia)) (*diago.DialogClientSession, error) {
 	if transport == "" {
 		transport = opts.Transport
 	}
@@ -32,6 +33,7 @@ func InviteContact(ctx context.Context, dg *diago.Diago, recipient sip.Uri, dest
 	}
 	d.InviteRequest.SetDestination(destination)
 	d.SetMediaSections(opts.MediaSections)
+	d.SetAdvertisedAddress(advertise)
 
 	// A phone that has sent nothing cannot be cancelled (RFC 3261 9.1) and sipgo
 	// would wait 32 s for it. Abandon the INVITE instead; it was never delivered
@@ -134,7 +136,7 @@ type DiagoDialer struct {
 }
 
 func (d *DiagoDialer) Invite(ctx context.Context, recipient sip.Uri, opts diago.InviteOptions) (*diago.DialogClientSession, error) {
-	return InviteContact(ctx, d.DG, recipient, recipient.HostPort(), opts.Transport, 0, opts, nil)
+	return InviteContact(ctx, d.DG, recipient, recipient.HostPort(), opts.Transport, 0, diago.AdvertisedAddress{}, opts, nil)
 }
 
 // ContactDialer carries explicit registration routing for outbound INVITEs.
@@ -145,11 +147,11 @@ type ContactDialer struct {
 func (d *ContactDialer) Invite(ctx context.Context, recipient sip.Uri, opts diago.InviteOptions) (*diago.DialogClientSession, error) {
 	dest := recipient.HostPort()
 	transport := opts.Transport
-	return InviteContact(ctx, d.DG, recipient, dest, transport, 0, opts, nil)
+	return InviteContact(ctx, d.DG, recipient, dest, transport, 0, diago.AdvertisedAddress{}, opts, nil)
 }
 
-func (d *ContactDialer) InviteRegistered(ctx context.Context, recipient sip.Uri, destination, transport string, noResponse time.Duration, opts diago.InviteOptions, onMediaUpdate func(*diago.DialogMedia)) (*diago.DialogClientSession, error) {
-	return InviteContact(ctx, d.DG, recipient, destination, transport, noResponse, opts, onMediaUpdate)
+func (d *ContactDialer) InviteRegistered(ctx context.Context, recipient sip.Uri, destination, transport string, noResponse time.Duration, advertise diago.AdvertisedAddress, opts diago.InviteOptions, onMediaUpdate func(*diago.DialogMedia)) (*diago.DialogClientSession, error) {
+	return InviteContact(ctx, d.DG, recipient, destination, transport, noResponse, advertise, opts, onMediaUpdate)
 }
 
 // InviteExtension dials a registered extension using stored contact routing.
@@ -170,7 +172,7 @@ func InviteOutLeg(ctx context.Context, dg Dialer, outURI sip.Uri, opts ConnectOp
 	}
 	switch d := dg.(type) {
 	case *ContactDialer:
-		return d.InviteRegistered(ctx, outURI, opts.DialDestination, opts.DialTransport, noResponse, inviteOpts, onMediaUpdate)
+		return d.InviteRegistered(ctx, outURI, opts.DialDestination, opts.DialTransport, noResponse, opts.Advertise, inviteOpts, onMediaUpdate)
 	}
 	return dg.Invite(ctx, outURI, inviteOpts)
 }

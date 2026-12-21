@@ -114,7 +114,7 @@ func (b *BridgePair) TransferHeld(req TransferRequest, hand *Handoff) error {
 
 	defer hand.Finish()
 	defer target.Close()
-	return b.joinLegs(ac.SessionID, held, heldExt, target, targetExt, req.MOHDir)
+	return b.joinLegs(ac.SessionID, held, heldExt, target, targetExt, ac.Trunk, req.MOHDir)
 }
 
 // transferFailed undoes a transfer whose target did not answer.
@@ -179,7 +179,11 @@ func (b *BridgePair) MergeHeld(first *ActiveCall, firstByCaller bool, h1 *Handof
 	}
 	go b.releaseTransferor(own1)
 	go b.releaseTransferor(own2)
-	return b.joinLegs(first.SessionID, held, heldExt, target, targetExt, mohDir)
+	trunk := first.Trunk
+	if trunk == "" {
+		trunk = second.Trunk
+	}
+	return b.joinLegs(first.SessionID, held, heldExt, target, targetExt, trunk, mohDir)
 }
 
 func (b *BridgePair) releaseTransferor(own Leg) {
@@ -194,13 +198,13 @@ func (b *BridgePair) releaseTransferor(own Leg) {
 }
 
 // joinLegs bridges two answered legs as a call of its own and supervises it.
-func (b *BridgePair) joinLegs(sessionID string, a Leg, extA string, c Leg, extC, mohDir string) error {
+func (b *BridgePair) joinLegs(sessionID string, a Leg, extA string, c Leg, extC, trunk, mohDir string) error {
 	if legGone(a) || legGone(c) {
 		endLeg(a, b.Log)
 		endLeg(c, b.Log)
 		return ErrCallGone
 	}
-	ac := &ActiveCall{SessionID: sessionID, CallerExt: extA, CalleeExt: extC, In: a, Out: c}
+	ac := &ActiveCall{SessionID: sessionID, CallerExt: extA, CalleeExt: extC, Trunk: trunk, Since: time.Now(), In: a, Out: c}
 	hc := newHoldController(b, context.Background(), ac, mohDir, a, c)
 	setOnMediaUpdate(a, hc.onInboundMediaUpdate)
 	setOnMediaUpdate(c, hc.onOutboundMediaUpdate)
@@ -227,7 +231,7 @@ func (b *BridgePair) Park(lot *ParkLot, slot string, ac *ActiveCall, byCaller bo
 	held, heldExt := ac.side(!byCaller)
 
 	ac.HoldRemoteWithMOH(context.Background(), ownExt, mohDir, b.Log)
-	pc := &ParkedCall{Slot: slot, Held: held, HeldExt: heldExt, SessionID: ac.SessionID, onEnd: hand.Finish}
+	pc := &ParkedCall{Slot: slot, Held: held, HeldExt: heldExt, SessionID: ac.SessionID, Trunk: ac.Trunk, onEnd: hand.Finish}
 	pc.moh = &MOHSession{cancel: ac.cancelHold}
 	setOnMediaUpdate(held, nil)
 	ac.setParked(true)
@@ -258,7 +262,7 @@ func (b *BridgePair) BridgeParked(retriever Leg, retrieverExt string, pc *Parked
 	}
 	pc.stopMOH()
 	defer pc.finish()
-	return b.joinLegs(pc.SessionID, retriever, retrieverExt, pc.Held, pc.HeldExt, mohDir)
+	return b.joinLegs(pc.SessionID, retriever, retrieverExt, pc.Held, pc.HeldExt, pc.Trunk, mohDir)
 }
 
 // playBusyOnLeg plays busy tone on an answered leg for the configured time.

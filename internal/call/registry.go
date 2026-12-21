@@ -14,8 +14,12 @@ import (
 type ActiveCall struct {
 	CallerExt string
 	CalleeExt string
-	In        Leg // caller side
-	Out       Leg // callee side
+	// Trunk names the trunk one of the legs goes over; empty for internal calls.
+	Trunk string
+	// Since is when the legs were bridged.
+	Since time.Time
+	In    Leg // caller side
+	Out   Leg // callee side
 	// SessionID is the Manager slot this call occupies (the first caller's dialog).
 	SessionID string
 	// ConsultIn is the holder's latest call while this one is on hold.
@@ -149,6 +153,8 @@ func (r *Registry) HangupAll() {
 type CallSnapshot struct {
 	CallerExt     string
 	CalleeExt     string
+	Trunk         string
+	Since         time.Time
 	TransferReady bool
 	HoldActive    bool
 	Parked        bool
@@ -203,6 +209,8 @@ func (r *Registry) Snapshots() []CallSnapshot {
 		out = append(out, CallSnapshot{
 			CallerExt:     ac.CallerExt,
 			CalleeExt:     ac.CalleeExt,
+			Trunk:         ac.Trunk,
+			Since:         ac.Since,
 			TransferReady: ac.TransferReady,
 			HoldActive:    ac.HoldActive,
 			Parked:        ac.Parked,

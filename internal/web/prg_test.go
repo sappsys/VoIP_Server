@@ -53,7 +53,7 @@ func TestMutationHandlersRedirect(t *testing.T) {
 			if loc := rr.Header().Get("Location"); loc != tc.expect {
 				t.Fatalf("location=%q want %q", loc, tc.expect)
 			}
-			if strings.Contains(rr.Body.String(), `<div class="app-shell">`) {
+			if strings.Contains(rr.Body.String(), `<main class="page">`) {
 				t.Fatalf("response must not contain full page layout")
 			}
 		})
@@ -114,7 +114,7 @@ func TestOnlyStatusPageRefreshes(t *testing.T) {
 func TestStatusFragmentIsPartialHTML(t *testing.T) {
 	s, _, _ := testWebServer(t)
 	body := s.statusLiveHTML(pbx.StatusReport{}, nil, "")
-	if strings.Contains(body, "<!DOCTYPE html>") || strings.Contains(body, "app-shell") {
+	if strings.Contains(body, "<!DOCTYPE html>") || strings.Contains(body, `<main class="page">`) {
 		t.Fatalf("fragment must not include layout:\n%s", body)
 	}
 	if !strings.Contains(body, `class="panel"`) {

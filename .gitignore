@@ -12,6 +12,7 @@ data/
 # Runtime / local data (contains credentials or personal info)
 extensions/*.toml
 !extensions/example.toml
+trunks/
 directory.xml
 phonebook/
 assets/moh/*

@@ -4,11 +4,13 @@ import (
 	"context"
 	"log/slog"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/emiago/diago"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 	"github.com/sappsys/VoIP_Server/internal/config"
@@ -23,6 +25,10 @@ type Binding struct {
 	source string
 	// missed counts consecutive unanswered keepalives.
 	missed int
+	// userAgent is the phone's User-Agent header; since is when this contact
+	// first registered (kept across refreshes). Neither survives a restart.
+	userAgent string
+	since     time.Time
 }
 
 // unreachable reports that the phone has stopped answering, typically because it
@@ -187,11 +193,16 @@ func (r *Registrar) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 		}
 		stored = rewriteContactForNAT(*contact.Clone(), source, r.preserveContactHost)
 		grantedSec = int(expiry.Seconds())
+		ua := ""
+		if h := req.GetHeader("User-Agent"); h != nil {
+			ua = h.Value()
+		}
 		changed = r.addBinding(user, source, Binding{
-			Contact: stored,
-			Expires: time.Now().Add(expiry),
-			granted: expiry,
-			source:  source,
+			Contact:   stored,
+			Expires:   time.Now().Add(expiry),
+			granted:   expiry,
+			source:    source,
+			userAgent: ua,
 		})
 		r.log.Info("register ok", "user", user, "contact", stored.Address.String(), "expires_sec", grantedSec, "source", source)
 	}
@@ -268,8 +279,13 @@ func (r *Registrar) addBinding(user, source string, b Binding) (changed bool) {
 	list := r.bindings[user]
 	out := make([]Binding, 0, len(list)+1)
 	for _, existing := range list {
-		if contactKey(existing.Contact.Address) == contactKey(b.Contact.Address) && existing.Expires.After(now) && !existing.unreachable() {
-			changed = false
+		if contactKey(existing.Contact.Address) == contactKey(b.Contact.Address) && existing.Expires.After(now) {
+			if !existing.unreachable() {
+				changed = false
+			}
+			if b.since.IsZero() {
+				b.since = existing.since // a refresh, not a new registration
+			}
 		}
 		if contactMatchesStored(user, existing.Contact, b.Contact, source, r.preserveContactHost) {
 			continue
@@ -279,6 +295,9 @@ func (r *Registrar) addBinding(user, source string, b Binding) (changed bool) {
 			continue
 		}
 		out = append(out, existing)
+	}
+	if b.since.IsZero() {
+		b.since = now
 	}
 	r.bindings[user] = append(out, b)
 	return changed
@@ -514,7 +533,7 @@ func (r *Registrar) pingBinding(ctx context.Context, client *sipgo.Client, ext s
 	}
 	pingCtx, cancel := context.WithTimeout(ctx, keepaliveTimeout)
 	defer cancel()
-	res, err := client.Do(pingCtx, req)
+	res, err := diago.ClientDo(pingCtx, client, req)
 	if ctx.Err() != nil {
 		return
 	}
@@ -556,5 +575,53 @@ func (r *Registrar) snapshotBindings() map[string][]Binding {
 			out[ext] = live
 		}
 	}
+	return out
+}
+
+// Registration describes one live binding of an extension, for status pages.
+type Registration struct {
+	Extension   string
+	Contact     string // where calls to the phone are sent
+	Source      string // address the REGISTER came from
+	Transport   string
+	UserAgent   string    // empty until the phone registers after a restart
+	Since       time.Time // zero if registered before the last restart
+	Expires     time.Time
+	Unreachable bool // has stopped answering keepalives
+}
+
+// Registrations returns the unexpired bindings, by extension and then age.
+func (r *Registrar) Registrations() []Registration {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	now := time.Now()
+	var out []Registration
+	for ext, list := range r.bindings {
+		for _, b := range list {
+			if !b.Expires.After(now) {
+				continue
+			}
+			uri, _, transport := bindingToDialTarget(ext, b)
+			if transport == "" {
+				transport = "udp"
+			}
+			out = append(out, Registration{
+				Extension:   ext,
+				Contact:     uri.HostPort(),
+				Source:      b.source,
+				Transport:   strings.ToUpper(transport),
+				UserAgent:   b.userAgent,
+				Since:       b.since,
+				Expires:     b.Expires,
+				Unreachable: b.unreachable(),
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Extension != out[j].Extension {
+			return out[i].Extension < out[j].Extension
+		}
+		return out[i].Since.Before(out[j].Since)
+	})
 	return out
 }

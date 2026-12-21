@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
 type ExportOptions struct {
@@ -74,6 +76,11 @@ func Export(layout Layout, opts ExportOptions, snapshotDB snapshotFunc) ([]byte,
 	}); err != nil {
 		return nil, err
 	}
+	if err := addDir(layout.TrunksRel, layout.TrunksDir, func(name string) bool {
+		return strings.HasPrefix(name, "trunk-") && strings.HasSuffix(name, ".toml")
+	}); err != nil {
+		return nil, err
+	}
 
 	if snapshotDB != nil {
 		tmp, err := os.CreateTemp("", "voip-db-*.db")
@@ -95,7 +102,7 @@ func Export(layout Layout, opts ExportOptions, snapshotDB snapshotFunc) ([]byte,
 
 	if opts.IncludeMOH {
 		_ = addDir(layout.MOHRel, layout.MOHDir, func(name string) bool {
-			return strings.HasSuffix(strings.ToLower(name), ".wav")
+			return strings.HasSuffix(strings.ToLower(name), ".wav") || name == config.MOHPlaylistFile
 		})
 	}
 	if opts.IncludePhonebook {

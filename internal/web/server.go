@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 )
 
 type Server struct {
+	mohMu sync.Mutex // one change to the hold music at a time
+
 	cfg          atomic.Pointer[config.Config] // replaced by a reload
 	cfgPath      string
 	extDir       string
@@ -121,6 +124,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/paging/delete", s.auth(s.handlePagingDelete))
 	mux.HandleFunc("/trunks", s.auth(s.handleTrunks))
 	mux.HandleFunc("/trunks/route", s.auth(s.handleTrunkRouteSave))
+	mux.HandleFunc("/trunks/save", s.auth(s.handleTrunkSave))
+	mux.HandleFunc("/trunks/delete", s.auth(s.handleTrunkDelete))
+	mux.HandleFunc("/dashboard/fragment", s.auth(s.handleDashboardFragment))
 	mux.HandleFunc("/users", s.auth(s.handleUsers))
 	mux.HandleFunc("/users/save", s.auth(s.handleUserSave))
 	mux.HandleFunc("/users/delete", s.auth(s.handleUserDelete))
@@ -130,6 +136,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/phonebook/save", s.auth(s.handlePhonebookSave))
 	mux.HandleFunc("/phonebook/delete", s.auth(s.handlePhonebookDelete))
 	mux.HandleFunc("/phonebook/", s.handlePhonebookStatic)
+	mux.HandleFunc("/settings", s.auth(s.handleSettings))
+	mux.HandleFunc("/settings/look", s.auth(s.handleLookSave))
+	mux.HandleFunc("/settings/moh/upload", s.auth(s.handleMOHUpload))
+	mux.HandleFunc("/settings/moh/playlist", s.auth(s.handleMOHPlaylist))
+	mux.HandleFunc("/settings/moh/delete", s.auth(s.handleMOHDelete))
+	mux.HandleFunc("/settings/moh/file", s.auth(s.handleMOHFile))
 	mux.HandleFunc("/reload", s.auth(s.handleReload))
 	mux.HandleFunc("/backup", s.auth(s.handleBackup))
 	mux.HandleFunc("/backup/download", s.auth(s.handleBackupDownload))
@@ -166,14 +178,24 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, content string) 
 }
 
 func (s *Server) renderWithHead(w http.ResponseWriter, r *http.Request, content, extraHead string) {
-	page := strings.Replace(layout, "{{CONTENT}}", content, 1)
-	page = strings.Replace(page, "{{VERSION}}", version.Version, -1)
+	page := strings.Replace(layout, "{{VERSION}}", version.Version, -1)
 	page = strings.Replace(page, "{{EXTRA_HEAD}}", extraHead, 1)
+	look := s.look(r)
+	page = strings.Replace(page, "{{LOOK}}", look.headHTML(), 1)
+	back := "/settings"
+	if r.Method == http.MethodGet {
+		back = r.URL.RequestURI()
+	}
+	page = strings.Replace(page, "{{MODE}}", modeForm(look.mode, back), 1)
 	adminNav := ""
 	if s.isAdmin(r) {
 		adminNav = `<a href="/users">Users</a><a href="/backup">Backup</a>`
 	}
 	page = strings.Replace(page, "{{ADMIN_NAV}}", adminNav, 1)
+	// Mark the current tab; /trunks/save showing an error is still Trunks.
+	tab := `<a href="/` + strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)[0] + `"`
+	page = strings.Replace(page, tab, tab+` aria-current="page"`, 1)
+	page = strings.Replace(page, "{{CONTENT}}", content, 1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(page))
 }
@@ -186,6 +208,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html")
 		page := strings.Replace(loginPage, "{{ERR}}", "", 1)
+		page = strings.Replace(page, "{{LOOK}}", cookieLook(r).headHTML(), 1)
 		page = strings.Replace(page, "{{VERSION}}", version.Version, -1)
 		w.Write([]byte(page))
 		return
@@ -197,11 +220,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		errHTML := `<p class="error">Invalid credentials</p>`
 		w.Header().Set("Content-Type", "text/html")
 		page := strings.Replace(loginPage, "{{ERR}}", errHTML, 1)
+		page = strings.Replace(page, "{{LOOK}}", cookieLook(r).headHTML(), 1)
 		page = strings.Replace(page, "{{VERSION}}", version.Version, -1)
 		w.Write([]byte(page))
 		return
 	}
 	s.sessions.Set(w, user)
+	s.userLook(u).setCookie(w) // for the sign-in page of this browser
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -211,18 +236,35 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	exts, _ := s.loadExtensions()
-	reg := s.pbx.RegisteredExtensions()
 	admin := s.isAdmin(r)
-	body := pageHeader("Dashboard", html.EscapeString(s.pbx.Stats())) +
-		panel("", statGrid(
-			statCard("Extensions configured", fmt.Sprintf("%d", len(exts)))+
-				statCard("Registered", fmt.Sprintf("%d", len(reg)))+
-				statCard("SIP listen", fmt.Sprintf("%s:%d", html.EscapeString(s.config().Server.BindHost), s.config().Server.BindPort))+
-				statCard("Version", html.EscapeString(version.Version)),
-		)) +
+	body := pageHeader("Dashboard", "Live overview; refreshes every 5 seconds.") +
+		`<div id="status-live" data-src="/dashboard/fragment">` + s.dashboardLiveHTML() + `</div>` +
 		adminOnly(admin, panel("Reload configuration", formPost("/reload", formActions(`<button type="submit">Reload config</button>`))))
-	s.render(w, r, body)
+	s.renderWithHead(w, r, body, statusScript)
+}
+
+func (s *Server) handleDashboardFragment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(s.dashboardLiveHTML()))
+}
+
+// dashboardLiveHTML is the part of the dashboard that refreshes: totals, one
+// line per trunk and one line per extension.
+func (s *Server) dashboardLiveHTML() string {
+	report := s.statusReport()
+	now := time.Now()
+	cfg := s.config()
+	return panel("", statGrid(
+		statCard("Extensions configured", fmt.Sprintf("%d", len(report.Extensions)))+
+			statCard("Extensions registered", fmt.Sprintf("%d", report.RegisteredCount))+
+			statCard("Trunks configured", fmt.Sprintf("%d", len(report.Trunks)))+
+			statCard("Trunks connected", fmt.Sprintf("%d", report.TrunksConnected()))+
+			statCard("Active calls", fmt.Sprintf("%d", report.ActiveCallCount))+
+			statText("SIP listen", fmt.Sprintf("%s:%d", html.EscapeString(cfg.Server.BindHost), cfg.Server.BindPort))+
+			statText("Version", html.EscapeString(version.Version)),
+	)) +
+		panel("Trunks", trunkStatusTable(report, now)) +
+		panel("Extensions", extensionLinesTable(report, now))
 }
 
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
@@ -250,8 +292,8 @@ func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 				deleteForm("/extensions/delete", "extension", e.Extension),
 			)
 		}
-		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%v</td><td>%v</td><td>%v</td><td>%s</td></tr>`,
-			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName), e.Enabled, e.CallWaiting, e.DND, actions)
+		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName), yesNo(e.Enabled), yesNo(e.CallWaiting), yesNo(e.DND), actions)
 	}
 	headers := th("Ext", "Name", "Enabled", "CW", "DND")
 	if admin {
@@ -289,7 +331,7 @@ func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 				checkField("Call waiting", fmt.Sprintf(`<input type="checkbox" name="call_waiting" value="1"%s>`, checkedAttr(cw)))+
 				checkField("Video", fmt.Sprintf(`<input type="checkbox" name="video_enabled" value="1"%s>`, checkedAttr(editing != nil && editing.VideoEnabled)))+
 				editFormActions(editing != nil, "/extensions",
-					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" extension"))),
+					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "extension")))),
 		)))
 	s.render(w, r, body)
 }
@@ -417,7 +459,7 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 				field("Ring timeout", fmt.Sprintf(`<input name="ring_timeout" placeholder="20"%s>`, valAttr(timeout)))+
 				field("Members", fmt.Sprintf(`<input name="members" placeholder="101,102"%s>`, valAttr(editMembers)))+
 				editFormActions(editing != nil, "/hunt",
-					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" group"))),
+					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "group")))),
 		)))
 	s.render(w, r, content)
 }
@@ -518,7 +560,7 @@ func (s *Server) handleConferences(w http.ResponseWriter, r *http.Request) {
 				field("PIN", fmt.Sprintf(`<input name="pin" inputmode="numeric" placeholder="%s">`, html.EscapeString(pinPlaceholder)))+
 				field("Max participants", fmt.Sprintf(`<input name="max_participants" placeholder="16"%s>`, valAttr(maxVal)))+
 				editFormActions(editing != nil, "/conferences",
-					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" room"))),
+					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "room")))),
 		)))
 	s.render(w, r, content)
 }
@@ -618,7 +660,7 @@ func (s *Server) handlePaging(w http.ResponseWriter, r *http.Request) {
 				field("Channel", fmt.Sprintf(`<input name="channel" placeholder="0"%s>`, valAttr(channelVal)))+
 				field("Members", fmt.Sprintf(`<input name="members" placeholder="101,102"%s>`, valAttr(editMembers)))+
 				editFormActions(editing != nil, "/paging",
-					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" group"))),
+					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "group")))),
 		)))
 	s.render(w, r, content)
 }
@@ -666,39 +708,6 @@ func (s *Server) handlePagingDelete(w http.ResponseWriter, r *http.Request) {
 	s.saved(w, r, s.store.DeletePagingGroup(id), "/paging")
 }
 
-func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
-	routes, _ := s.store.ListTrunkRoutes()
-	routeMap := map[int]store.TrunkRoute{}
-	for _, rt := range routes {
-		routeMap[rt.TrunkID] = rt
-	}
-	admin := s.isAdmin(r)
-
-	var rows string
-	for _, t := range s.config().EnabledTrunks() {
-		rt := routeMap[t.ID]
-		if rt.RouteType == "" {
-			rt.RouteType = "all"
-		}
-		keepalive, _ := config.NormalizeTrunkKeepalive(t.Keepalive)
-		rows += fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%ds</td><td>%ds</td><td>%s</td><td>%s</td></tr>`,
-			t.ID, html.EscapeString(t.Name), html.EscapeString(t.Prefix), html.EscapeString(t.Server),
-			html.EscapeString(keepalive), max(0, t.KeepaliveSeconds), t.RegisterExpirySeconds,
-			html.EscapeString(rt.RouteType), html.EscapeString(rt.RouteTarget))
-		if admin {
-			rows += fmt.Sprintf(`<tr class="subform-row"><td colspan="9"><form class="inline-form-row" method="post" action="/trunks/route">
-<input type="hidden" name="trunk_id" value="%d">
-<select name="route_type"><option value="all" %s>All extensions</option>
-<option value="extension" %s>Extension</option><option value="group" %s>Hunt group</option></select>
-<input name="route_target" value="%s" placeholder="101 or 500"><button type="submit" class="btn-secondary btn-sm">Save route</button></form></td></tr>`,
-				t.ID, sel(rt.RouteType, "all"), sel(rt.RouteType, "extension"), sel(rt.RouteType, "group"), html.EscapeString(rt.RouteTarget))
-		}
-	}
-	content := pageHeader("Trunks", "Connection details are in <code>config.toml</code>. Set inbound routing below.") +
-		panel("Trunk routes", dataTable(th("ID", "Name", "Prefix", "Server", "Keepalive", "Ping(s)", "Reg(s)", "Route", "Target"), rows))
-	s.render(w, r, content)
-}
-
 // inRange checks a number against the dial plan: others could never be called.
 func inRange(what, number string, lo, hi int) error {
 	if n, err := strconv.Atoi(number); err != nil || n < lo || n > hi || strconv.Itoa(n) != number {
@@ -725,7 +734,9 @@ func (s *Server) handleTrunkRouteSave(w http.ResponseWriter, r *http.Request) {
 		RouteType:   r.FormValue("route_type"),
 		RouteTarget: strings.TrimSpace(r.FormValue("route_target")),
 	}
-	if route.RouteType != "all" && route.RouteTarget == "" {
+	if route.RouteType == "all" {
+		route.RouteTarget = "" // the box is hidden, but still sent
+	} else if route.RouteTarget == "" {
 		s.saved(w, r, errors.New("enter the extension or group that gets the calls"), "")
 		return
 	}
@@ -777,7 +788,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 				field("Password", fmt.Sprintf(`<input name="password" type="password" placeholder="%s"%s>`, html.EscapeString(passPlaceholder), passRequired))+
 				roleSelect(role)+
 				editFormActions(editing != nil, "/users",
-					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" user"))),
+					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "user")))),
 		))
 	s.render(w, r, content)
 }

@@ -198,6 +198,15 @@ func TestREQ_PBX_MulticastPaging(t *testing.T) {
 
 const trunkHost = "127.0.0.2"
 
+// mustShowTrunkCall checks that the status report lists one call over the trunk.
+func mustShowTrunkCall(t *testing.T, pbx *testPBX, trunkName string) {
+	t.Helper()
+	calls := pbx.Srv.Status().BridgedCalls
+	if len(calls) != 1 || calls[0].Trunk != trunkName || calls[0].Since.IsZero() {
+		t.Fatalf("status calls = %+v, want one over trunk %s", calls, trunkName)
+	}
+}
+
 func trunkPBX(t *testing.T, route *store.TrunkRoute) (*testPBX, *handset) {
 	t.Helper()
 	port := freeUDPPort(t)
@@ -240,6 +249,7 @@ func TestREQ_PBX_OutboundTrunkCall(t *testing.T) {
 	}
 	pa, pt := startProbe(ctx, t, "111", out, toneA), startProbe(ctx, t, "carrier", leg, toneB)
 	mustTalk(t, "trunk call", pa, toneA, pt, toneB)
+	mustShowTrunkCall(t, pbx, "Carrier")
 	_ = leg.Hangup(ctx)
 	mustEnd(t, out, 3*time.Second, "REQ-CALL-4 trunk")
 	if last, _ := pbx.Store.GetLastDialed("111"); last != "905551234" {
@@ -269,6 +279,7 @@ func TestREQ_PBX_InboundTrunkCall(t *testing.T) {
 	}
 	pt, pb := startProbe(ctx, t, "carrier", out, toneA), startProbe(ctx, t, "110", leg, toneB)
 	mustTalk(t, "inbound trunk call", pt, toneA, pb, toneB)
+	mustShowTrunkCall(t, pbx, "Carrier")
 	if n := pbx.Srv.Status().ActiveCallCount; n != 1 {
 		t.Fatalf("active calls = %d", n)
 	}

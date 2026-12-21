@@ -1,16 +1,21 @@
 package trunk
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
 func TestTrunkServerDest(t *testing.T) {
-	if got := trunkServerDest("sip.carrier.com:5061"); got != "sip.carrier.com:5061" {
+	ctx := context.Background()
+	// A name without an address is left to sipgo (SRV).
+	h := &Handler{addrs: map[string]resolved{"sip.carrier.com": {at: time.Now()}}}
+	if got := h.serverAddr(ctx, "sip.carrier.com:5061"); got != "sip.carrier.com:5061" {
 		t.Fatalf("got %q", got)
 	}
-	if got := trunkServerDest("10.0.0.1"); got != "10.0.0.1:5060" {
+	if got := h.serverAddr(ctx, "10.0.0.1"); got != "10.0.0.1:5060" {
 		t.Fatalf("got %q", got)
 	}
 }

@@ -71,6 +71,11 @@ func statCard(label, value string) string {
 		html.EscapeString(label), value)
 }
 
+// statText is a stat card whose value is text, not a number.
+func statText(label, value string) string {
+	return strings.Replace(statCard(label, value), `class="stat-card"`, `class="stat-card stat-text"`, 1)
+}
+
 func emptyState(msg string) string {
 	return `<p class="empty-state">` + html.EscapeString(msg) + `</p>`
 }

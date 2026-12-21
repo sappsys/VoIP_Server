@@ -2,6 +2,7 @@ package trunk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -102,10 +103,12 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 			return
 		}
 
+		// Registered trunks should be pinged too: a REGISTER refresh comes only
+		// every 45 minutes or so, and a NAT router forgets the mapping that lets
+		// the provider's calls in long before that.
 		want := map[int]config.TrunkConfig{}
 		for _, t := range cfg.EnabledTrunks() {
-			mode, err := config.NormalizeTrunkKeepalive(t.Keepalive)
-			if err != nil || mode != "options" || t.KeepaliveInterval() < 0 {
+			if !t.Pings() {
 				continue
 			}
 			want[t.ID] = t
@@ -148,6 +151,9 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 }
 
 func (h *Handler) maintainTrunkOptions(ctx context.Context, client *sipgo.Client, t config.TrunkConfig) {
+	if !t.Registers() {
+		h.resetState(t.ID) // a registered trunk's state belongs to the REGISTER loop
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -156,8 +162,7 @@ func (h *Handler) maintainTrunkOptions(ctx context.Context, client *sipgo.Client
 		if current == nil || !current.Enabled {
 			return
 		}
-		mode, err := config.NormalizeTrunkKeepalive(current.Keepalive)
-		if err != nil || mode != "options" {
+		if !current.Pings() {
 			return
 		}
 		h.pingTrunkOptions(ctx, client, *current)
@@ -170,61 +175,94 @@ func (h *Handler) maintainTrunkOptions(ctx context.Context, client *sipgo.Client
 	}
 }
 
+// pingTrunkOptions pings every address of the trunk's server: the provider may call
+// from any of them, and a NAT router may let in only addresses we send to.
 func (h *Handler) pingTrunkOptions(ctx context.Context, client *sipgo.Client, t config.TrunkConfig) {
-	cfg := h.cfgSnapshot()
+	inUse := h.serverAddr(ctx, t.Server)
+	addrs := h.serverAddrs(ctx, t.Server)
+	results := make([]pingResult, len(addrs))
+	var wg sync.WaitGroup
+	for i, addr := range addrs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = h.pingServer(ctx, client, t, addr)
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return
+	}
+
+	best := 0
+	for i, r := range results {
+		if addrs[i] == inUse && (r.ok || !results[best].ok) {
+			best = i
+		} else if r.ok && !results[best].ok {
+			best = i
+		}
+	}
+	res := results[best]
+	if res.ok {
+		h.useServer(t.Server, addrs[best])
+		h.learnAddress(t, res.via)
+	}
+	// For a registered trunk the ping only keeps the NAT mapping open; its state
+	// is what the provider said to the REGISTER.
+	if t.Registers() {
+		return
+	}
+	state := StateUnreachable
+	if res.ok {
+		state = StateReachable
+	}
+	h.setState(t.ID, state, res.detail)
+}
+
+type pingResult struct {
+	ok     bool
+	detail string
+	via    *sip.ViaHeader // of the response: how the provider sees us
+}
+
+func (h *Handler) pingServer(ctx context.Context, client *sipgo.Client, t config.TrunkConfig, dest string) (r pingResult) {
+	defer func() {
+		if h.Log != nil {
+			h.Log.Debug("trunk options keepalive", "trunk", t.Name, "server", dest, "ok", r.ok, "result", r.detail)
+		}
+	}()
 	uri := parseTrunkURI(t.Server, t.Username)
-	dest := trunkServerDest(t.Server)
 	req := sip.NewRequest(sip.OPTIONS, uri)
 	req.SetDestination(dest)
-	if cfg != nil {
+	if cfg := h.cfgSnapshot(); cfg != nil {
 		appendNATContact(req, cfg, t.Transport)
 	}
 
 	pingCtx, cancel := context.WithTimeout(ctx, trunkPingTimeout)
 	defer cancel()
-
-	res, err := client.Do(pingCtx, req)
+	start := time.Now()
+	res, err := diago.ClientDo(pingCtx, client, req)
 	if err != nil {
-		if h.Log != nil {
-			h.Log.Debug("trunk options keepalive failed", "trunk", t.Name, "server", dest, "error", err)
-		}
-		return
+		return pingResult{detail: "no answer: " + err.Error()}
 	}
-	if res.StatusCode == sip.StatusUnauthorized || res.StatusCode == sip.StatusProxyAuthRequired {
-		user := t.Username
-		if user == "" {
-			user = uri.User
-		}
-		if t.Password == "" {
-			if h.Log != nil {
-				h.Log.Debug("trunk options keepalive unauthorized", "trunk", t.Name, "server", dest, "status", res.StatusCode)
-			}
-			return
-		}
-		res, err = client.DoDigestAuth(pingCtx, req, res, sipgo.DigestAuth{
-			Username: user,
+	challenged := res.StatusCode == sip.StatusUnauthorized || res.StatusCode == sip.StatusProxyAuthRequired
+	if challenged && t.Password != "" {
+		res, err = diago.ClientDoDigestAuth(pingCtx, client, req, res, sipgo.DigestAuth{
+			Username: t.Username,
 			Password: t.Password,
 		})
 		if err != nil {
-			if h.Log != nil {
-				h.Log.Debug("trunk options keepalive digest failed", "trunk", t.Name, "server", dest, "error", err)
-			}
-			return
+			return pingResult{detail: "authentication failed: " + err.Error()}
 		}
+		challenged = false
 	}
-	if res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
-		if h.Log != nil {
-			h.Log.Debug("trunk options keepalive ok", "trunk", t.Name, "server", dest, "status", res.StatusCode)
-		}
-		return
+	r = pingResult{via: res.Via(), detail: fmt.Sprintf("%d %s", res.StatusCode, res.Reason)}
+	// Without a password a challenge is an answer too: the provider is there.
+	if challenged || res.IsSuccess() {
+		r.ok = true
+		r.detail += ", " + roundTrip(time.Since(start))
 	}
-	code := 0
-	if res != nil {
-		code = res.StatusCode
-	}
-	if h.Log != nil {
-		h.Log.Debug("trunk options keepalive bad status", "trunk", t.Name, "server", dest, "status", code)
-	}
+	return r
 }
 
 // appendNATContact sets Contact to the public signaling address so keepalives
@@ -265,8 +303,7 @@ func (h *Handler) runRegisterSupervisor(ctx context.Context, dg *diago.Diago) {
 		}
 		want := map[int]config.TrunkConfig{}
 		for _, t := range cfg.EnabledTrunks() {
-			mode, err := config.NormalizeTrunkKeepalive(t.Keepalive)
-			if err != nil || mode != "register" {
+			if !t.Registers() {
 				continue
 			}
 			want[t.ID] = t
@@ -309,6 +346,7 @@ func (h *Handler) runRegisterSupervisor(ctx context.Context, dg *diago.Diago) {
 }
 
 func (h *Handler) maintainTrunkRegister(ctx context.Context, dg *diago.Diago, t config.TrunkConfig) {
+	h.resetState(t.ID)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -317,16 +355,16 @@ func (h *Handler) maintainTrunkRegister(ctx context.Context, dg *diago.Diago, t 
 		if current == nil || !current.Enabled {
 			return
 		}
-		mode, err := config.NormalizeTrunkKeepalive(current.Keepalive)
-		if err != nil || mode != "register" {
+		if !current.Registers() {
 			return
 		}
-		err = h.registerSession(ctx, dg, *current)
+		err := h.registerSession(ctx, dg, *current)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
+		h.setState(t.ID, StateRegisterFailed, err.Error())
 		if h.Log != nil {
-			h.Log.Warn("trunk register keepalive failed", "trunk", current.Name, "server", current.Server, "error", err)
+			h.Log.Warn("trunk register failed", "trunk", current.Name, "server", current.Server, "error", err)
 		}
 		retry := max(current.KeepaliveInterval(), 10*time.Second)
 		select {
@@ -344,10 +382,11 @@ func (h *Handler) registerSession(ctx context.Context, dg *diago.Diago, t config
 		recipient.UriParams.Add("transport", t.Transport)
 	}
 	expiry := t.RegisterExpiry()
+	server := h.serverAddr(ctx, t.Server)
 	opts := diago.RegisterOptions{
 		Username:  t.Username,
 		Password:  t.Password,
-		ProxyHost: trunkServerDest(t.Server),
+		ProxyHost: server,
 		Expiry:    expiry,
 	}
 	rtx, err := dg.RegisterTransaction(ctx, recipient, opts)
@@ -355,15 +394,18 @@ func (h *Handler) registerSession(ctx context.Context, dg *diago.Diago, t config
 		return err
 	}
 	if err := rtx.Register(ctx); err != nil {
+		var refused *diago.RegisterResponseError
+		if !errors.As(err, &refused) && ctx.Err() == nil {
+			h.skipServer(ctx, t.Server, server) // no answer: try its next address
+		}
 		return err
 	}
+	if c := rtx.Origin.Contact(); c != nil { // as the provider saw us
+		h.setAdvertised(t, c.Address.Host, c.Address.Port)
+	}
+	h.setState(t.ID, StateRegistered, fmt.Sprintf("expiry %ds, refreshed automatically", int(expiry.Seconds())))
 	if h.Log != nil {
 		h.Log.Info("trunk register ok", "trunk", t.Name, "server", t.Server, "expires_sec", int(expiry.Seconds()))
 	}
 	return rtx.QualifyLoop(ctx)
-}
-
-func trunkServerDest(server string) string {
-	uri := parseTrunkURI(server, "")
-	return fmt.Sprintf("%s:%d", uri.Host, uri.Port)
 }

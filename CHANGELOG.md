@@ -8,6 +8,28 @@ an `alpha` or `beta` prerelease suffix.
 
 ## [Unreleased]
 
+## [v0.2.3beta] - 2026-12-21
+
+### Added
+
+- Settings page in the web UI. Every user can choose one of seven themes and Light, Dark or Auto (follows the device); Light/Dark/Auto is also in the top bar of every page. The choice is saved per user account
+- Music on hold can be managed on the Settings page (admins): listen, upload, download and delete WAV files, and choose which play and in what order (drag the rows or use the arrows), or in random order. The choice is stored as `playlist.txt` in the MOH directory and is part of backups that include MOH; without it all files play by name, as before
+- New web UI design: light and dark versions, a navigation bar that stays in view and marks the current page, layouts for phones, and a new logo. It still loads nothing from the internet
+- Trunks can be added, edited and deleted on the web UI's Trunks page, like extensions. Registering and the OPTIONS keepalive are separate settings there (`register = true`, `keepalive = "options"`/`"off"`); the form says that registering is what lets calls in, and new trunks do both. The old `keepalive = "register"` still loads, as both. Each is stored in `trunks/trunk-<id>.toml` (`paths.trunks_dir`); trunks in `config.toml` are shown read-only. Backups include the trunk files
+- Dashboard: trunks configured and connected next to the extension totals; a live panel with one line per trunk (state, since, last check, calls, detail) and one with one line per extension (registered line: contact, transport, source, device, registered since, expiry, calls)
+- Status page: the same trunk and extension panels, a Trunk column in active calls, and a Trunk calls panel (calls over trunks now and the last 20 logged)
+
+### Fixed
+
+- The server could crash while shutting down if a SIP request (transfer progress, hold, keepalive) was still waiting for its reply
+- Restored backup files were world-readable; they are written mode 0640 (config, extensions and trunks hold passwords)
+- Trunk calls through a NAT router had no audio, and the caller stayed on the line after the extension hung up: the provider was told the PBX's private address, so its ACK never arrived. The PBX now takes its public address and port from the provider's replies and uses them on trunk calls; phones still get `external_host`
+- Hanging up a call whose ACK never arrived sends BYE to the caller
+- Trunk registration failed at random with 401 when the provider's name stands for several servers: the login reply could go to a different server than the challenge came from. Requests now stay on one server and move on when it stops answering; the keepalive pings all of them
+- Edit and Delete buttons in web UI tables stay side by side
+- Routing a trunk to "All extensions" clears the target and hides its box
+- Registering and the keepalive were one setting (`keepalive = "register"` or `"options"`), so a registered trunk sent nothing between registrations (about every 45 minutes) and a NAT router closed the way in for the provider's calls. They are now separate: a trunk can register and be pinged with OPTIONS every `keepalive_seconds`
+
 ## [v0.2.2beta] - 2026-12-21
 
 ### Fixed

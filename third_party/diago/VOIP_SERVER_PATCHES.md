@@ -22,10 +22,19 @@ directory, then carry over the changes upstream has not made itself, and run
 - `waitAnswer` keeps waiting after sipgo's limit of ten provisional responses (phones
   that repeat 180 Ringing).
 - `WithReferHandler` (`refer_request.go`): the PBX handles REFER itself.
+- `SetAdvertisedAddress` (`advertise.go`) on server and client dialogs: the Contact and
+  SDP address of one call, for a provider that reaches the PBX at its public address
+  while phones use the private one.
+- `Hangup` of an answered call whose ACK never came sends BYE (`advertise.go`,
+  `hangupUnacked`). Upstream sent 480 after the 200, and the caller stayed on the line.
 - Request handlers recover from panics; requests without From or To are logged safely.
 - `ContactBehindNAT` (`nat_contact.go`): a phone behind NAT is reached at the address
   its request came from. `MediaConfig.RTPNAT` sets symmetric RTP for all calls; an
   option value of 0 keeps it.
+
+- A request always gives a response or an error (`client_do.go`). sipgo's `Do` can return
+  neither when the transaction is terminated from elsewhere, and the caller crashed. Test:
+  `client_do_test.go`.
 
 ## Media
 

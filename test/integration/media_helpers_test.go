@@ -54,14 +54,17 @@ func readRTPBytes(ctx context.Context, sess diago.DialogSession, minBytes int) e
 	return fmt.Errorf("read %d bytes, need >= %d", total, minBytes)
 }
 
-// writeToneFrames sends non-silent PCM frames toward the PBX/server peer.
+// writeToneFrames sends non-silent PCM frames toward the PBX/server peer. The
+// returned function stops it and waits: the next writer must not overlap this one.
 func writeToneFrames(ctx context.Context, sess diago.DialogSession) context.CancelFunc {
 	w, err := legMedia(sess).AudioWriter()
 	if err != nil {
 		return func() {}
 	}
 	toneCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		frame := make([]byte, rtpFrameSize)
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
@@ -81,7 +84,10 @@ func writeToneFrames(ctx context.Context, sess diago.DialogSession) context.Canc
 			}
 		}
 	}()
-	return cancel
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func waitHoldMOHBytes(ctx context.Context, pbx *testPBX, callerExt, calleeExt string, min int64) error {

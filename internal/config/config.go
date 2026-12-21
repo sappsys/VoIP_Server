@@ -31,6 +31,8 @@ type Config struct {
 	Trunks   []TrunkConfig  `toml:"trunks"`
 	// Users are the [[web.users]] entries (Web.Users).
 	Users []WebUser `toml:"-"`
+
+	trunksDir string // resolved Paths.TrunksDir
 }
 
 type ServerConfig struct {
@@ -110,6 +112,8 @@ type DatabaseConfig struct {
 
 type PathsConfig struct {
 	ExtensionsDir string `toml:"extensions_dir"`
+	// TrunksDir holds trunks added in the web UI, one file each (default "trunks").
+	TrunksDir string `toml:"trunks_dir"`
 	// PhonebookDir holds static remote-phonebook XML files served under /phonebook/.
 	// The database-backed directory.xml is always available regardless of this setting.
 	PhonebookDir string `toml:"phonebook_dir"`
@@ -139,15 +143,30 @@ type TrunkConfig struct {
 	// InboundHosts are further hosts, addresses or networks (CIDR) the provider sends
 	// calls from. Calls from Server are always accepted.
 	InboundHosts []string `toml:"inbound_hosts,omitempty"`
-	// Keepalive: options (default), register, or off.
+	// Register sends REGISTER to the provider, which is how it learns where to
+	// send this account's calls. Needs username.
+	Register bool `toml:"register"`
+	// Keepalive is the OPTIONS ping: options (default) or off. It checks the
+	// provider answers and keeps a NAT mapping open; it is not a registration.
+	// The old value "register" means register = true with the OPTIONS ping.
 	Keepalive string `toml:"keepalive"`
-	// KeepaliveSeconds is the OPTIONS ping interval for NAT/liveness (default:
+	// KeepaliveSeconds is the OPTIONS ping interval (default:
 	// server.trunk_keepalive_seconds; 0 in the file disables it).
 	KeepaliveSeconds Seconds `toml:"keepalive_seconds"`
 	// RegisterExpirySeconds is the REGISTER Expires sent to the provider (default 3600).
 	RegisterExpirySeconds int  `toml:"register_expiry_seconds"`
 	Enabled               bool `toml:"enabled"`
+	// File is the trunk file of a trunk added in the web UI; empty for config.toml.
+	File string `toml:"-"`
 }
+
+// MOHPlaylistFile, in the hold music directory, names the WAV files to play, one per
+// line in playing order. Without it every WAV file there is played. A line MOHRandomLine
+// asks for random order.
+const (
+	MOHPlaylistFile = "playlist.txt"
+	MOHRandomLine   = "#random"
+)
 
 // Seconds is an interval for which 0 in the file means off. The zero value means
 // "not set", so that it can get a default.
@@ -188,6 +207,23 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.Users = cfg.Web.Users
+	if cfg.Paths.TrunksDir == "" {
+		cfg.Paths.TrunksDir = "trunks"
+	}
+	cfg.trunksDir = cfg.Paths.TrunksDir
+	if !filepath.IsAbs(cfg.trunksDir) {
+		cfg.trunksDir = filepath.Join(filepath.Dir(path), cfg.trunksDir)
+	}
+	for i := range cfg.Trunks { // before web trunks are added, as before
+		if cfg.Trunks[i].ID == 0 {
+			cfg.Trunks[i].ID = i + 1
+		}
+	}
+	webTrunks, err := LoadTrunkFiles(cfg.trunksDir)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Trunks = append(cfg.Trunks, webTrunks...)
 	setDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -265,18 +301,25 @@ func setDefaults(cfg *Config) {
 	setNATDefaults(cfg)
 	cfg.Tones.ApplyDefaults()
 	for i := range cfg.Trunks {
-		if cfg.Trunks[i].Transport == "" {
-			cfg.Trunks[i].Transport = "udp"
-		}
 		if cfg.Trunks[i].ID == 0 {
 			cfg.Trunks[i].ID = i + 1
 		}
-		if cfg.Trunks[i].KeepaliveSeconds == 0 {
-			cfg.Trunks[i].KeepaliveSeconds = cfg.Server.TrunkKeepaliveSeconds
-		}
-		if cfg.Trunks[i].RegisterExpirySeconds == 0 {
-			cfg.Trunks[i].RegisterExpirySeconds = 3600
-		}
+		cfg.applyTrunkDefaults(&cfg.Trunks[i])
+	}
+}
+
+func (c *Config) applyTrunkDefaults(t *TrunkConfig) {
+	if t.Transport == "" {
+		t.Transport = "udp"
+	}
+	if mode, _ := NormalizeTrunkKeepalive(t.Keepalive); mode == "register" {
+		t.Register, t.Keepalive = true, "options"
+	}
+	if t.KeepaliveSeconds == 0 {
+		t.KeepaliveSeconds = c.Server.TrunkKeepaliveSeconds
+	}
+	if t.RegisterExpirySeconds == 0 {
+		t.RegisterExpirySeconds = 3600
 	}
 }
 
@@ -313,7 +356,12 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("maximum 10 trunks allowed")
 	}
 	seen := map[string]bool{}
+	ids := map[int]string{}
 	for _, t := range c.Trunks {
+		if other, dup := ids[t.ID]; dup {
+			return fmt.Errorf("trunks %q and %q have the same id %d", other, t.Name, t.ID)
+		}
+		ids[t.ID] = t.Name
 		if t.Prefix == "" {
 			return fmt.Errorf("trunk %q: prefix required", t.Name)
 		}
@@ -326,12 +374,11 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("trunk %q: inbound_hosts: %w", t.Name, err)
 			}
 		}
-		mode, err := NormalizeTrunkKeepalive(t.Keepalive)
-		if err != nil {
+		if _, err := NormalizeTrunkKeepalive(t.Keepalive); err != nil {
 			return fmt.Errorf("trunk %q: %w", t.Name, err)
 		}
-		if mode == "register" && t.Username == "" {
-			return fmt.Errorf("trunk %q: keepalive register requires username", t.Name)
+		if t.Registers() && t.Username == "" {
+			return fmt.Errorf("trunk %q: register requires username", t.Name)
 		}
 		if t.RegisterExpirySeconds < 0 {
 			return fmt.Errorf("trunk %q: register_expiry_seconds must be >= 0", t.Name)
@@ -520,7 +567,7 @@ func (c *Config) EnabledTrunks() []TrunkConfig {
 	return out
 }
 
-// NormalizeTrunkKeepalive returns options (default), register, or off.
+// NormalizeTrunkKeepalive returns options (default), off, or the old value register.
 func NormalizeTrunkKeepalive(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", "options":
@@ -530,8 +577,20 @@ func NormalizeTrunkKeepalive(mode string) (string, error) {
 	case "off", "none", "disabled":
 		return "off", nil
 	default:
-		return "", fmt.Errorf("keepalive must be options, register, or off")
+		return "", fmt.Errorf("keepalive must be options or off")
 	}
+}
+
+// Registers reports whether the trunk registers with its provider.
+func (t *TrunkConfig) Registers() bool {
+	mode, _ := NormalizeTrunkKeepalive(t.Keepalive)
+	return t.Register || mode == "register"
+}
+
+// Pings reports whether the trunk sends OPTIONS keepalives.
+func (t *TrunkConfig) Pings() bool {
+	mode, err := NormalizeTrunkKeepalive(t.Keepalive)
+	return err == nil && mode != "off" && t.KeepaliveInterval() >= 0
 }
 
 // KeepaliveInterval returns the OPTIONS ping interval for a trunk; negative is off.

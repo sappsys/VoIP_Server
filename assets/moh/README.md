@@ -12,6 +12,10 @@ files after clone or deploy.
 3. Prefer **8 kHz mono** PCM WAV for best phone compatibility (the server can
    resample stereo or other rates, but mono 8 kHz is the most reliable).
 
+Admins can also upload, download and delete files on the web UI's Settings page,
+and choose which ones play and in what order. That choice is stored here as
+`playlist.txt`, one file name per line, with a line `#random` for random order; delete it to play all files by name again.
+
 ## Licensing
 
 Do **not** commit third-party hold music (e.g. commercial tracks or downloads

@@ -21,15 +21,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatusFragment(w http.ResponseWriter, r *http.Request) {
 	filter := r.URL.Query().Get("filter")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(s.statusLiveHTML(s.pbx.Status(), s.filteredCallLog(filter), filter)))
+	w.Write([]byte(s.statusLiveHTML(s.statusReport(), s.filteredCallLog(filter), filter)))
 }
 
 func (s *Server) statusPageHTML(filter string) string {
-	report := s.pbx.Status()
+	report := s.statusReport()
 	var b strings.Builder
 	b.WriteString(pageHeader("Status",
-		fmt.Sprintf("Version <strong>%s</strong> · %d registered · %d active calls",
-			html.EscapeString(version.Version), report.RegisteredCount, report.ActiveCallCount)))
+		fmt.Sprintf("Version <strong>%s</strong> · live view, refreshes every 5 seconds",
+			html.EscapeString(version.Version))))
 	src := "/status/fragment?filter=" + url.QueryEscape(filter)
 	b.WriteString(`<div id="status-live" data-src="` + html.EscapeString(src) + `">`)
 	b.WriteString(s.statusLiveHTML(report, s.filteredCallLog(filter), filter))
@@ -55,26 +55,13 @@ func (s *Server) statusLiveHTML(report pbx.StatusReport, log []store.CallLogEntr
 	hist, _ := s.store.ListExtensionHistory()
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf(`<p class="status-meta">Updated %s · %d registered · %d active</p>`,
-		time.Now().Format("15:04:05"), report.RegisteredCount, report.ActiveCallCount))
+	now := time.Now()
+	b.WriteString(fmt.Sprintf(`<p class="status-meta">Updated %s · extensions %d/%d registered · trunks %d/%d connected · %d active calls</p>`,
+		now.Format("15:04:05"), report.RegisteredCount, len(report.Extensions),
+		report.TrunksConnected(), len(report.Trunks), report.ActiveCallCount))
 
-	var extRows strings.Builder
-	for _, e := range report.Extensions {
-		stateClass := "badge-offline"
-		stateLabel := "offline"
-		if e.Registered {
-			stateClass = "badge-online"
-			stateLabel = "online"
-		}
-		with := e.InCallWith
-		if with == "" {
-			with = "—"
-		}
-		extRows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%v</td><td>%d</td><td>%s</td></tr>`,
-			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName),
-			badge(stateClass, stateLabel), e.DND, e.ActiveCalls, html.EscapeString(with)))
-	}
-	b.WriteString(panel("Extensions", dataTable(th("Ext", "Name", "Online", "DND", "Calls", "In call with"), extRows.String())))
+	b.WriteString(panel("Trunks", trunkStatusTable(report, now)))
+	b.WriteString(panel("Extensions", extensionLinesTable(report, now)))
 
 	var callBody strings.Builder
 	if len(report.BridgedCalls) == 0 && len(report.Connecting) == 0 {
@@ -88,16 +75,22 @@ func (s *Server) statusLiveHTML(report pbx.StatusReport, log []store.CallLogEntr
 			} else if c.TransferReady {
 				state = "transfer ready"
 			}
-			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td></tr>`,
-				html.EscapeString(c.CallerExt), html.EscapeString(c.CalleeExt), state))
+			trunkName := c.Trunk
+			if trunkName == "" {
+				trunkName = "—"
+			}
+			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+				html.EscapeString(c.CallerExt), html.EscapeString(c.CalleeExt), html.EscapeString(trunkName), state))
 		}
 		for _, sess := range report.Connecting {
-			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>connecting</td></tr>`,
+			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>—</td><td>connecting</td></tr>`,
 				html.EscapeString(sess.Caller), html.EscapeString(sess.Callee)))
 		}
-		callBody.WriteString(dataTable(th("Caller", "Callee", "State"), rows.String()))
+		callBody.WriteString(dataTable(th("Caller", "Callee", "Trunk", "State"), rows.String()))
 	}
 	b.WriteString(panel("Active calls", callBody.String()))
+	trunkLog, _ := s.store.ListCallLog(200) // not narrowed by the filter below
+	b.WriteString(trunkCallsPanel(report, trunkLog, now))
 
 	if len(report.ParkedSlots) > 0 {
 		var slots strings.Builder

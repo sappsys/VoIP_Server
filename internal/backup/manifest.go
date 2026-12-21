@@ -18,6 +18,7 @@ type Manifest struct {
 	ExtensionsDir     string      `json:"extensions_dir"`
 	MOHDir            string      `json:"moh_dir,omitempty"`
 	PhonebookDir      string      `json:"phonebook_dir,omitempty"`
+	TrunksDir         string      `json:"trunks_dir,omitempty"` // absent in older backups
 	IncludeMOH        bool        `json:"include_moh"`
 	IncludePhonebook  bool        `json:"include_phonebook"`
 	Files             []FileEntry `json:"files"`
@@ -39,6 +40,7 @@ func newManifest(layout Layout, opts ExportOptions) *Manifest {
 		ExtensionsDir:     layout.ExtensionsRel,
 		MOHDir:            layout.MOHRel,
 		PhonebookDir:      layout.PhonebookRel,
+		TrunksDir:         layout.TrunksRel,
 		IncludeMOH:        opts.IncludeMOH,
 		IncludePhonebook:  opts.IncludePhonebook,
 	}

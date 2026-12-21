@@ -145,7 +145,7 @@ func (t *RegisterTransaction) register(ctx context.Context) error {
 					return res, nil
 
 				case <-tx.Done():
-					return nil, tx.Err()
+					return answered(nil, tx.Err())
 
 				case <-ctx.Done():
 					return nil, ctx.Err()
@@ -153,7 +153,7 @@ func (t *RegisterTransaction) register(ctx context.Context) error {
 			}
 		}
 
-		return client.Do(ctx, req, sipgo.ClientRequestRegisterBuild)
+		return ClientDo(ctx, client, req, sipgo.ClientRequestRegisterBuild)
 	}()
 	if err != nil {
 		return fmt.Errorf("fail to create transaction req=%q: %w", req.StartLine(), err)
@@ -180,7 +180,7 @@ func (t *RegisterTransaction) register(ctx context.Context) error {
 	}
 
 	if res.StatusCode == sip.StatusUnauthorized || res.StatusCode == sip.StatusProxyAuthRequired {
-		res, err = client.DoDigestAuth(ctx, req, res, sipgo.DigestAuth{
+		res, err = ClientDoDigestAuth(ctx, client, req, res, sipgo.DigestAuth{
 			Username: username,
 			Password: password,
 		})
@@ -284,13 +284,13 @@ func (t *RegisterTransaction) doRequest(ctx context.Context, req *sip.Request) e
 	// Send request and parse response
 	// req.SetDestination(*dst)
 	req.RemoveHeader("Via")
-	res, err := client.Do(ctx, req, sipgo.ClientRequestRegisterBuild)
+	res, err := ClientDo(ctx, client, req, sipgo.ClientRequestRegisterBuild)
 	if err != nil {
 		return fmt.Errorf("fail to get response req=%q : %w", req.StartLine(), err)
 	}
 
 	if res.StatusCode == sip.StatusUnauthorized || res.StatusCode == sip.StatusProxyAuthRequired {
-		res, err = client.DoDigestAuth(ctx, req, res, sipgo.DigestAuth{
+		res, err = ClientDoDigestAuth(ctx, client, req, res, sipgo.DigestAuth{
 			Username: username,
 			Password: password,
 		})

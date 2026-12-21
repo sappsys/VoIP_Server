@@ -172,7 +172,7 @@ install_tree() {
 		mkdir -p "$INSTALL_DIR"
 	fi
 
-	mkdir -p "$INSTALL_DIR"/{data,extensions,phonebook,assets/moh,assets/sounds}
+	mkdir -p "$INSTALL_DIR"/{data,extensions,trunks,phonebook,assets/moh,assets/sounds}
 
 	log "installing binary"
 	local src
@@ -242,7 +242,7 @@ fix_permissions() {
 	log "setting ownership on $INSTALL_DIR"
 	chown -R "${RUN_USER}:${RUN_GROUP}" "$INSTALL_DIR"
 	chmod 0750 "$INSTALL_DIR"
-	chmod 0750 "$INSTALL_DIR/data" "$INSTALL_DIR/extensions"
+	chmod 0750 "$INSTALL_DIR/data" "$INSTALL_DIR/extensions" "$INSTALL_DIR/trunks"
 	chmod 0640 "$INSTALL_DIR/config.toml" 2>/dev/null || true
 }
 
