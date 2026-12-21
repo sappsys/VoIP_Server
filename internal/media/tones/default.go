@@ -1,13 +1,18 @@
 package tones
 
-var defaultProfile = ukProfile()
+import "sync/atomic"
+
+var defaultProfile atomic.Pointer[Profile]
 
 // SetDefaultProfile records the server tone plan for call signalling.
 func SetDefaultProfile(p Profile) {
-	defaultProfile = p
+	defaultProfile.Store(&p)
 }
 
 // DefaultProfile returns the configured server tone plan.
 func DefaultProfile() Profile {
-	return defaultProfile
+	if p := defaultProfile.Load(); p != nil {
+		return *p
+	}
+	return ukProfile()
 }

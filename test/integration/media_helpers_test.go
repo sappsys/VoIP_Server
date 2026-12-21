@@ -21,7 +21,7 @@ const minMOHBytes int64 = 320
 // Use only when the PCM bridge is stopped (e.g. MOH during hold) — never while the
 // bridge is also reading the same leg.
 func readRTPBytes(ctx context.Context, sess diago.DialogSession, minBytes int) error {
-	r, err := sess.Media().AudioReader()
+	r, err := legMedia(sess).AudioReader()
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func readRTPBytes(ctx context.Context, sess diago.DialogSession, minBytes int) e
 
 // writeToneFrames sends non-silent PCM frames toward the PBX/server peer.
 func writeToneFrames(ctx context.Context, sess diago.DialogSession) context.CancelFunc {
-	w, err := sess.Media().AudioWriter()
+	w, err := legMedia(sess).AudioWriter()
 	if err != nil {
 		return func() {}
 	}
@@ -179,4 +179,13 @@ func assertTwoWayRTP(t *testing.T, ctx context.Context, a, b diago.DialogSession
 	if err := readRTPBytes(readCtx2, a, minBytes); err != nil {
 		t.Fatalf("peer A did not receive RTP from B: %v", err)
 	}
+}
+
+// legMedia is the audio of a server or client leg.
+func legMedia(sess diago.DialogSession) *diago.DialogMedia {
+	m, ok := sess.(interface{ Media() *diago.DialogMedia })
+	if !ok {
+		return nil
+	}
+	return m.Media()
 }

@@ -2,27 +2,24 @@ package call
 
 import (
 	"context"
-	"time"
+	"log/slog"
 
 	"github.com/emiago/diago"
+	"github.com/sappsys/VoIP_Server/internal/media/tones"
 )
 
-// RingCaller sends ringing to the caller without delivering the call to an endpoint.
-func RingCaller(ctx context.Context, in *diago.DialogServerSession) error {
-	in.Trying()
-	if err := in.Ringing(); err != nil {
+// RingCaller lets the caller hear ringing, without any phone being called, until
+// ctx is done or the caller hangs up (do not disturb).
+func RingCaller(ctx context.Context, in *diago.DialogServerSession, profile tones.Profile, log *slog.Logger) error {
+	if err := in.Trying(); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(4 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-in.Context().Done():
-			return nil
-		case <-ticker.C:
-			_ = in.Ringing()
-		}
+	ring := NewRinger(ctx, in, profile, log)
+	ring.Start()
+	defer ring.Stop()
+	select {
+	case <-ctx.Done():
+	case <-in.Context().Done():
 	}
+	return nil
 }

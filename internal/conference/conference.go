@@ -14,9 +14,9 @@ import (
 )
 
 type Room struct {
-	Number string
-	Mixer  roomMixer
-	mu     sync.Mutex
+	Number   string
+	Mixer    roomMixer
+	mu       sync.Mutex
 	sessions []*diago.DialogServerSession
 	count    int // admitted participants (past the PIN gate)
 	reserved int // capacity slots held by callers still authenticating
@@ -37,7 +37,7 @@ type stoppableMOH interface {
 
 // conferenceMOHStart is overridden in tests to verify MOH lifecycle ordering.
 var conferenceMOHStart = func(ctx context.Context, in *diago.DialogServerSession, mohDir string, log *slog.Logger) stoppableMOH {
-	return call.StartMOHServer(ctx, in, mohDir, log)
+	return call.StartMOH(ctx, in, mohDir, tones.DefaultProfile(), log)
 }
 
 type Manager struct {
@@ -51,13 +51,16 @@ func NewManager(log *slog.Logger) *Manager {
 }
 
 func (m *Manager) room(number string, max int) *Room {
+	if max < 2 {
+		max = 16
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r, ok := m.rooms[number]; ok {
+		r.mu.Lock()
+		r.max = max // may have been edited since the room was first used
+		r.mu.Unlock()
 		return r
-	}
-	if max < 2 {
-		max = 16
 	}
 	r := &Room{Number: number, Mixer: audiobridge.NewConferenceMixer(m.log), max: max}
 	m.rooms[number] = r
@@ -110,9 +113,10 @@ func (m *Manager) HandleJoin(ctx context.Context, in *diago.DialogServerSession,
 		return err
 	}
 
-	if conf.PINHash != "" {
+	// Rooms saved without a PIN by older versions have the hash of an empty one.
+	if conf.PINHash != "" && !store.CheckPassword(conf.PINHash, "") {
 		if !m.collectPIN(ctx, in, conf.PINHash, opts) {
-			in.Hangup(ctx)
+			call.EndLeg(in, m.log)
 			if m.log != nil {
 				m.log.Info("conference pin rejected", "room", conf.Number, "from", in.FromUser())
 			}
@@ -125,11 +129,12 @@ func (m *Manager) HandleJoin(ctx context.Context, in *diago.DialogServerSession,
 	room.reserved--
 	room.count++
 	room.sessions = append(room.sessions, in)
+	participants := room.count
 	room.mu.Unlock()
 	admitted = true
 
 	if m.log != nil {
-		m.log.Info("conference joined", "room", conf.Number, "from", in.FromUser(), "participants", room.count)
+		m.log.Info("conference joined", "room", conf.Number, "from", in.FromUser(), "participants", participants)
 	}
 	room.reconcile(opts.MOHDir, m.log)
 
@@ -322,4 +327,25 @@ func (m *Manager) Participants(number string) int {
 		return r.count
 	}
 	return 0
+}
+
+// HangupAll ends the calls of all participants (shutdown).
+func (m *Manager) HangupAll() {
+	m.mu.Lock()
+	var all []*diago.DialogServerSession
+	for _, r := range m.rooms {
+		r.mu.Lock()
+		all = append(all, r.sessions...)
+		r.mu.Unlock()
+	}
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, s := range all {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			call.EndLeg(s, m.log)
+		}()
+	}
+	wg.Wait()
 }

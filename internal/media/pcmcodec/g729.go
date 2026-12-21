@@ -2,6 +2,7 @@ package pcmcodec
 
 import (
 	"fmt"
+	"sync"
 
 	g729 "github.com/hunydev/g729"
 )
@@ -9,7 +10,12 @@ import (
 const (
 	g729FrameSamples = 80
 	g729FrameBytes   = 10
+	g729SIDBytes     = 2
 )
+
+// g729Mu serialises the library: its fixed-point arithmetic reports overflow in a
+// package variable, so concurrent calls would disturb each other's audio.
+var g729Mu sync.Mutex
 
 type g729State struct {
 	dec *g729.Decoder
@@ -31,9 +37,15 @@ func decodeG729(h *Handler, payload []byte) ([]int16, error) {
 	if len(payload) == 0 {
 		return nil, nil
 	}
+	// Annex B appends a 2-byte comfort noise frame when the talker goes silent.
+	if len(payload)%g729FrameBytes == g729SIDBytes {
+		payload = payload[:len(payload)-g729SIDBytes]
+	}
 	if len(payload)%g729FrameBytes != 0 {
 		return nil, fmt.Errorf("g729 payload len %d not multiple of %d", len(payload), g729FrameBytes)
 	}
+	g729Mu.Lock()
+	defer g729Mu.Unlock()
 	frames := len(payload) / g729FrameBytes
 	out := make([]int16, 0, frames*g729FrameSamples)
 	framePCM := make([]int16, g729FrameSamples)
@@ -58,6 +70,8 @@ func encodeG729(h *Handler, samples []int16) ([]byte, error) {
 	if len(samples)%g729FrameSamples != 0 {
 		return nil, fmt.Errorf("g729 pcm len %d not multiple of %d", len(samples), g729FrameSamples)
 	}
+	g729Mu.Lock()
+	defer g729Mu.Unlock()
 	frames := len(samples) / g729FrameSamples
 	out := make([]byte, 0, frames*g729FrameBytes)
 	frameBits := make([]byte, g729FrameBytes)

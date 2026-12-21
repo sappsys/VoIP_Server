@@ -27,7 +27,12 @@ func testWebServer(t *testing.T) (*Server, *store.Store, string) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	cfg := &config.Config{Web: config.WebConfig{SessionSecret: "secret"}}
-	s := New(cfg, "", dir, pbDir, st, nil, nil)
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[web]\nsession_secret = \"secret\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Extensions need a folder of their own: config.toml is not one.
+	s := New(cfg, cfgPath, filepath.Join(dir, "extensions"), pbDir, st, nil, nil)
 	return s, st, pbDir
 }
 

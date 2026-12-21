@@ -98,7 +98,7 @@ func TestFormsUsePostNotHTMX(t *testing.T) {
 	}
 }
 
-func TestNonStatusPagesOmitHTMX(t *testing.T) {
+func TestOnlyStatusPageRefreshes(t *testing.T) {
 	s, _, _ := testWebServer(t)
 	cookie := loginAs(t, s, "viewer")
 
@@ -106,8 +106,8 @@ func TestNonStatusPagesOmitHTMX(t *testing.T) {
 	req.AddCookie(cookie)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
-	if strings.Contains(rr.Body.String(), "htmx.org") {
-		t.Fatal("htmx should not load on non-status pages")
+	if strings.Contains(rr.Body.String(), "<script") {
+		t.Fatal("other pages must not have the refresh script")
 	}
 }
 
@@ -122,12 +122,12 @@ func TestStatusFragmentIsPartialHTML(t *testing.T) {
 	}
 }
 
-func TestStatusPageIncludesHTMX(t *testing.T) {
-	page := strings.Replace(layout, "{{CONTENT}}", `<div id="status-live"></div>`, 1)
-	page = strings.Replace(page, "{{VERSION}}", "test", 1)
-	page = strings.Replace(page, "{{EXTRA_HEAD}}", htmxScript, 1)
-	page = strings.Replace(page, "{{ADMIN_NAV}}", "", 1)
-	if !strings.Contains(page, "htmx.org") {
-		t.Fatal("status layout should include htmx when extra head set")
+func TestStatusPageRefreshesItself(t *testing.T) {
+	page := strings.Replace(layout, "{{EXTRA_HEAD}}", statusScript, 1)
+	if !strings.Contains(page, "live.dataset.src") {
+		t.Fatal("status layout lost the refresh script")
+	}
+	if strings.Contains(page, "src=\"http") {
+		t.Fatal("pages must work without internet access")
 	}
 }

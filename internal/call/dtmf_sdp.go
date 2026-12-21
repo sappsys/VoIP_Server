@@ -1,6 +1,8 @@
 package call
 
 import (
+	"strings"
+
 	"github.com/emiago/diago"
 	diagomedia "github.com/emiago/diago/media"
 )
@@ -17,7 +19,7 @@ func sdpBodiesForDTMF(in *diago.DialogServerSession) [][]byte {
 		}
 	}
 	if ms := in.MediaSession(); ms != nil {
-		if b := ms.LocalSDP(); len(b) > 0 {
+		if b := ms.LocalSDP(true); len(b) > 0 {
 			bodies = append(bodies, b)
 		}
 	}
@@ -45,12 +47,12 @@ func buildTelephoneEventPTSetFromSDPs(ms *diagomedia.MediaSession, sdpBodies [][
 	pts := make(map[uint8]bool)
 	addTE := func(codecs []diagomedia.Codec) {
 		for _, c := range codecs {
-			if c.Name == "telephone-event" {
+			if strings.EqualFold(c.Name, "telephone-event") {
 				pts[c.PayloadType] = true
 			}
 		}
 	}
-	if primary.Name == "telephone-event" {
+	if strings.EqualFold(primary.Name, "telephone-event") {
 		pts[primary.PayloadType] = true
 	}
 	if ms != nil {

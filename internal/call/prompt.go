@@ -3,7 +3,6 @@ package call
 import (
 	"context"
 	"log/slog"
-	"os"
 
 	"github.com/emiago/diago"
 )
@@ -15,21 +14,21 @@ func PlayPromptToServer(ctx context.Context, in *diago.DialogServerSession, path
 	if path == "" || in == nil {
 		return nil
 	}
-	if _, err := os.Stat(path); err != nil {
-		if log != nil {
-			log.Warn("prompt file missing", "path", path, "error", err)
-		}
-		return err
-	}
-	pb, err := in.PlaybackCreate()
+	samples, err := loadAudio8k(path)
 	if err != nil {
+		if log != nil {
+			log.Warn("prompt unavailable", "path", path, "error", err)
+		}
 		return err
 	}
-	if !playWavFile(ctx, in.Context(), &pb, path, log) {
-		if log != nil {
-			log.Debug("prompt playback ended", "path", path)
-		}
+	if !answered(in) {
+		samples = withLeadIn(samples)
 	}
+	if err := AnswerSession(in); err != nil {
+		return err
+	}
+	defer recoverHoldPlayback("prompt", log)
+	playPCM(ctx, dialogContext(in), in, clipSource(samples), log, nil)
 	return nil
 }
 
@@ -47,5 +46,5 @@ func AnswerAndPrompt(ctx context.Context, in *diago.DialogServerSession, path st
 		return
 	}
 	_ = PlayPromptToServer(ctx, in, path, log)
-	in.Hangup(ctx)
+	endLeg(in, log)
 }

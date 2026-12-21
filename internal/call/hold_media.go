@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -72,9 +73,9 @@ var HoldLeaveHook func()
 // wavPlaybackCodecSupported reports whether diago AudioPlayback can stream WAV to this codec.
 func wavPlaybackCodecSupported(c diagomedia.Codec) bool {
 	switch {
-	case c.PayloadType == 0 && c.Name == "PCMU":
+	case c.PayloadType == 0 && strings.EqualFold(c.Name, "PCMU"):
 		return true
-	case c.PayloadType == 8 && c.Name == "PCMA":
+	case c.PayloadType == 8 && strings.EqualFold(c.Name, "PCMA"):
 		return true
 	default:
 		return false
@@ -297,23 +298,14 @@ func playToneControlled(ctx context.Context, callDone context.Context, pb *diago
 	}
 }
 
-func resetServerLeg(in *diago.DialogServerSession) {
-	if in == nil || in.DialogServerSession == nil {
+func resetLeg(l Leg) {
+	if l == nil {
 		return
 	}
-	in.SetAudioReader(nil)
-	in.SetAudioWriter(nil)
+	clearSessionMediaHooks(l)
 }
 
-func resetClientLeg(out *diago.DialogClientSession) {
-	if out == nil || out.DialogClientSession == nil {
-		return
-	}
-	out.SetAudioReader(nil)
-	out.SetAudioWriter(nil)
-}
-
-func resetLegRTP(in *diago.DialogServerSession, out *diago.DialogClientSession) {
+func resetLegRTP(in, out Leg) {
 	resetDialogLegRTP(in)
 	resetDialogLegRTP(out)
 }
@@ -324,21 +316,17 @@ type MOHSession struct {
 	player *holdPlayer
 }
 
-// StartMOHServer plays MOH on an inbound leg using PlaybackControlCreate so Stop()
-// halts playback immediately (required before conference mixer or call bridge).
-func StartMOHServer(ctx context.Context, in *diago.DialogServerSession, mohDir string, log *slog.Logger) *MOHSession {
-	if in == nil {
+// StartMOH plays hold music to a leg until Stop. Playback goes through pcmcodec RTP
+// writes, so every negotiated codec gets the WAV files and Stop takes effect at
+// once (required before conference mixer or call bridge).
+func StartMOH(ctx context.Context, l Leg, mohDir string, profile tones.Profile, log *slog.Logger) *MOHSession {
+	if l == nil {
 		return nil
 	}
-	return newMOHSession(ctx, in.Context(), mohDir, log, in.PlaybackControlCreate)
-}
-
-// StartMOHClient plays MOH on an outbound leg with stoppable playback.
-func StartMOHClient(ctx context.Context, out *diago.DialogClientSession, mohDir string, log *slog.Logger) *MOHSession {
-	if out == nil {
-		return nil
-	}
-	return newMOHSession(ctx, out.Context(), mohDir, log, out.PlaybackControlCreate)
+	mohCtx, cancel := context.WithCancel(ctx)
+	player := &holdPlayer{}
+	player.startMOH(mohCtx, dialogContext(l), mohDir, profile, log, l, mohPlaybackCreate(l))
+	return &MOHSession{cancel: cancel, player: player}
 }
 
 func newMOHSession(

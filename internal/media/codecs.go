@@ -10,38 +10,40 @@ import (
 
 // Voice codec identifiers used in config and SDP negotiation.
 const (
-	CodecPCMU    = "PCMU"
-	CodecPCMA    = "PCMA"
-	CodecG722    = "G722"
-	CodecG723    = "G723"
-	CodecG72353  = "G723-53"
-	CodecG72363  = "G723-63"
-	CodecG729    = "G729"
-	CodecG72616  = "G726-16"
-	CodecG72624  = "G726-24"
-	CodecG72632  = "G726-32"
-	CodecG72640  = "G726-40"
-	CodecDTMF    = "telephone-event"
+	CodecPCMU   = "PCMU"
+	CodecPCMA   = "PCMA"
+	CodecG722   = "G722"
+	CodecG723   = "G723"
+	CodecG72353 = "G723-53"
+	CodecG72363 = "G723-63"
+	CodecG729   = "G729"
+	CodecG72616 = "G726-16"
+	CodecG72624 = "G726-24"
+	CodecG72632 = "G726-32"
+	CodecG72640 = "G726-40"
+	CodecDTMF   = "telephone-event"
 )
 
-// DefaultVoiceCodecIDs is the preferred negotiation order for bridged calls.
+// DefaultVoiceCodecIDs is the preferred negotiation order for bridged calls. G.723
+// comes last: it can only be passed through, without hold music or prompts.
 var DefaultVoiceCodecIDs = []string{
 	CodecPCMU,
 	CodecPCMA,
 	CodecG722,
 	CodecG729,
-	CodecG72363,
-	CodecG72353,
 	CodecG72632,
 	CodecG72616,
 	CodecG72624,
 	CodecG72640,
+	CodecG72363,
+	CodecG72353,
 	CodecDTMF,
 }
 
 var voiceCodecTable = map[string]diagomedia.Codec{
-	CodecPCMU:   diagomedia.CodecAudioUlaw,
-	CodecPCMA:   diagomedia.CodecAudioAlaw,
+	// diago names its codecs in lower case; phones are used to PCMU/PCMA in SDP.
+	CodecPCMU:   {PayloadType: 0, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "PCMU"},
+	CodecPCMA:   {PayloadType: 8, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "PCMA"},
 	CodecG722:   {PayloadType: 9, SampleRate: 8000, SampleDur: 20 * time.Millisecond, NumChannels: 1, Name: "G722"},
 	CodecG723:   {PayloadType: 4, SampleRate: 8000, SampleDur: 30 * time.Millisecond, NumChannels: 1, Name: "G723"},
 	CodecG72363: {PayloadType: 4, SampleRate: 8000, SampleDur: 30 * time.Millisecond, NumChannels: 1, Name: "G723"},

@@ -3,8 +3,8 @@ package audiobridge
 import (
 	"io"
 
-	"github.com/emiago/diago"
 	diagomedia "github.com/emiago/diago/media"
+	"github.com/sappsys/VoIP_Server/internal/media/pcmcodec"
 )
 
 // rtpSampleWriter is the subset of RTPPacketWriter used for low-latency relay.
@@ -25,14 +25,10 @@ func rtpPacketWriterForLeg(leg SessionLeg) *diagomedia.RTPPacketWriter {
 	if leg == nil {
 		return nil
 	}
-	switch s := leg.(type) {
-	case *diago.DialogServerSession:
-		return s.RTPPacketWriter
-	case *diago.DialogClientSession:
-		return s.RTPPacketWriter
-	default:
-		return nil
+	if m := leg.Media(); m != nil {
+		return m.RTPPacketWriter
 	}
+	return nil
 }
 
 // audioRelayWriter returns a low-latency writer for bridging/transcoding.
@@ -40,7 +36,11 @@ func audioRelayWriter(leg SessionLeg, codec diagomedia.Codec) (io.Writer, error)
 	if pw := rtpPacketWriterForLeg(leg); pw != nil {
 		return &rtpRelayWriter{w: pw, codec: codec, marker: true}, nil
 	}
-	return leg.AudioWriter()
+	m := leg.Media()
+	if m == nil {
+		return nil, errNoMedia
+	}
+	return m.AudioWriter()
 }
 
 // newRTPRelayWriterForTest exposes relay construction for unit tests.
@@ -54,5 +54,5 @@ func (r *rtpRelayWriter) Write(b []byte) (int, error) {
 	}
 	marker := r.marker
 	r.marker = false
-	return r.w.WriteSamples(b, r.codec.SampleTimestamp(), marker, r.codec.PayloadType)
+	return r.w.WriteSamples(b, pcmcodec.TimestampTicks(r.codec, len(b)), marker, r.codec.PayloadType)
 }

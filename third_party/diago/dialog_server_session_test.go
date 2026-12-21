@@ -4,7 +4,9 @@
 package diago
 
 import (
+	"bytes"
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -64,7 +66,7 @@ func TestIntegrationDialogServerEarlyMedia(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		dialog, err := dialer.Invite(ctx, sip.Uri{User: "dialer", Host: "127.0.0.1", Port: 15010}, InviteOptions{
+		dialog, med, err := dialer.Invite(ctx, sip.Uri{User: "dialer", Host: "127.0.0.1", Port: 15010}, InviteOptions{
 			OnResponse: func(res *sip.Response) error {
 				t.Log("Received resp", res.StatusCode)
 				allResponses = append(allResponses, *res.Clone())
@@ -76,31 +78,31 @@ func TestIntegrationDialogServerEarlyMedia(t *testing.T) {
 			return
 		}
 		defer dialog.Close()
+		defer med.Close()
 		<-dialog.Context().Done()
 		t.Log("Dialog done")
 	}()
 
 	d := <-waitDialog
 
-	err = d.ProgressMedia()
+	earlyMed, err := d.ProgressMedia(ProgressMediaOptions{})
 	require.NoError(t, err)
+	defer earlyMed.Close()
 
 	// It is valid to also send 180
 	time.Sleep(500 * time.Millisecond)
 	require.NoError(t, d.Ringing())
 
 	// We can play some file ringtone
-	playback, err := d.PlaybackCreate()
+	playback, err := earlyMed.PlaybackCreate()
 	require.NoError(t, err)
 	_, err = playback.PlayFile("testdata/files/demo-echodone.wav")
 	require.NoError(t, err)
 
 	// We can now answer
-	err = d.Answer()
-	require.NoError(t, err)
+	require.NoError(t, d.AnswerEarlyMedia(earlyMed, AnswerOptions{}))
 
-	// New playback is needed to follow new media session
-	playback, err = d.PlaybackCreate()
+	playback, err = earlyMed.PlaybackCreate()
 	require.NoError(t, err)
 	_, err = playback.PlayFile("testdata/files/demo-echodone.wav")
 	require.NoError(t, err)
@@ -134,7 +136,7 @@ func TestIntegrationDialogServerReinvite(t *testing.T) {
 		require.NoError(t, err)
 
 		go func() {
-			dialog, err := dg.Invite(ctx, sip.Uri{User: "dialer", Host: "127.0.0.1", Port: 15060}, InviteOptions{})
+			dialog, _, err := dg.Invite(ctx, sip.Uri{User: "dialer", Host: "127.0.0.1", Port: 15060}, InviteOptions{})
 			require.NoError(t, err)
 			<-dialog.Context().Done()
 			t.Log("Dialog done")
@@ -161,12 +163,186 @@ func TestIntegrationDialogServerReinvite(t *testing.T) {
 	require.NoError(t, err)
 	d := <-waitDialog
 
-	err = d.Answer()
+	_, err = d.Answer(AnswerOptions{})
 	require.NoError(t, err)
 	err = d.ReInvite(d.Context())
 	require.NoError(t, err)
 
 	d.Hangup(context.TODO())
+}
+
+func TestIntegrationDialogServerHoldUnholdKeepsAudio(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	newDiago := func(port int) *Diago {
+		ua, _ := sipgo.NewUA()
+		t.Cleanup(func() { ua.Close() })
+		return NewDiago(ua, WithTransport(Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: port}))
+	}
+
+	answered := make(chan *DialogServerSession, 1)
+	uas := newDiago(15077)
+	err := uas.ServeBackground(ctx, func(d *DialogServerSession) {
+		med, err := d.Answer(AnswerOptions{})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer med.Close()
+		answered <- d
+		med.Echo()
+	})
+	require.NoError(t, err)
+
+	uac := newDiago(15067)
+	require.NoError(t, uac.ServeBackground(ctx, func(*DialogServerSession) {}))
+	dialog, med, err := uac.Invite(ctx, sip.Uri{User: "echo", Host: "127.0.0.1", Port: 15077}, InviteOptions{})
+	require.NoError(t, err)
+	defer med.Close()
+	uasDialog := <-answered
+
+	reader, err := med.AudioReader()
+	require.NoError(t, err)
+	writer, err := med.AudioWriter()
+	require.NoError(t, err)
+	echoed := make(chan []byte, 16)
+	go func() {
+		buf := make([]byte, 160)
+		for {
+			n, err := reader.Read(buf)
+			if err != nil {
+				return
+			}
+			if n > 0 {
+				echoed <- bytes.Clone(buf[:n])
+			}
+		}
+	}()
+	// Audio flows as on a call, a frame every 20ms: one can be lost while a session swaps
+	value := byte(0)
+	echoes := func() {
+		t.Helper()
+		value++
+		frame := bytes.Repeat([]byte{value}, 160)
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		timeout := time.After(3 * time.Second)
+		for {
+			_, err := writer.Write(frame)
+			require.NoError(t, err)
+			select {
+			case got := <-echoed:
+				if bytes.Equal(got, frame) {
+					return
+				}
+			case <-tick.C:
+			case <-timeout:
+				t.Fatal("no echo")
+			}
+		}
+	}
+	echoes()
+
+	// The held side sends nothing, so the holder's reader waits through both swaps
+	require.NoError(t, uasDialog.Hold(ctx))
+	require.NoError(t, uasDialog.Unhold(ctx))
+	echoes()
+
+	require.NoError(t, dialog.Hangup(ctx))
+}
+
+func TestIntegrationDialogServerPeerCodecPruneReinvite(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ua, _ := sipgo.NewUA(sipgo.WithUserAgent("uas"))
+	defer ua.Close()
+
+	uas := NewDiago(ua, WithTransport(Transport{
+		Transport:       "udp",
+		BindHost:        "127.0.0.1",
+		BindPort:        0,
+		MediaExternalIP: net.IPv4(203, 0, 113, 10),
+	}))
+	type answerResult struct {
+		dialog *DialogServerSession
+		err    error
+	}
+	answerCh := make(chan answerResult, 1)
+	err := uas.ServeBackground(ctx, func(d *DialogServerSession) {
+		// This is the reported role: the peer sends the initial INVITE and
+		// Diago answers it as the UAS. RTP NAT must not change the SIP flow.
+		med, err := d.Answer(AnswerOptions{
+			RTPNAT:        media.RTPNATSymetric,
+			OnMediaUpdate: func(*DialogMedia) {},
+		})
+		if err != nil {
+			answerCh <- answerResult{err: err}
+			return
+		}
+		reader, err := med.AudioReader()
+		answerCh <- answerResult{dialog: d, err: err}
+		if err != nil {
+			return
+		}
+		go func() {
+			_, _ = reader.Read(make([]byte, 160))
+		}()
+		<-d.Context().Done()
+	})
+	require.NoError(t, err)
+	require.NotZero(t, uas.transports[0].BindPort)
+
+	peerUA, _ := sipgo.NewUA(sipgo.WithUserAgent("peer"))
+	defer peerUA.Close()
+	peer := newDialer(peerUA)
+	err = peer.ServeBackground(ctx, func(*DialogServerSession) {})
+	require.NoError(t, err)
+
+	dialog, peerMedia, err := peer.Invite(ctx, sip.Uri{User: "service", Host: "127.0.0.1", Port: uas.transports[0].BindPort}, InviteOptions{})
+	require.NoError(t, err)
+	defer dialog.Close()
+	answer := <-answerCh
+	require.NoError(t, answer.err)
+	require.NotNil(t, answer.dialog)
+	require.Eventually(t, func() bool {
+		return answer.dialog.LoadState() == sip.DialogStateConfirmed
+	}, time.Second, 10*time.Millisecond)
+	require.Contains(t, string(dialog.InviteRequest.Body()), " 0 8 101")
+
+	// The initial peer offer contains PCMU, PCMA and telephone-event. The
+	// post-answer offer intentionally prunes PCMA, matching the SBC behavior.
+	prunedMedia := peerMedia.MediaSession().Fork()
+	prunedMedia.Codecs = []media.Codec{
+		media.CodecAudioUlaw,
+		media.CodecTelephoneEvent8000,
+	}
+	prunedOffer := prunedMedia.LocalSDP(false)
+	require.Contains(t, string(prunedOffer), " 0 101")
+	require.NotContains(t, string(prunedOffer), " 0 8 101")
+	reinvite := sip.NewRequest(sip.INVITE, dialog.RemoteContact().Address)
+	reinvite.AppendHeader(dialog.InviteRequest.Contact())
+	reinvite.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	reinvite.SetBody(prunedOffer)
+
+	reinviteCtx, cancelReinvite := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelReinvite()
+	res, err := dialog.Do(reinviteCtx, reinvite)
+	require.NoError(t, err)
+	require.Equal(t, sip.StatusOK, res.StatusCode)
+	require.NotNil(t, res.Contact())
+	contentType := res.ContentType()
+	require.NotNil(t, contentType)
+	require.Equal(t, "application/sdp", contentType.Value())
+	require.NotEmpty(t, res.Body())
+	require.Contains(t, string(res.Body()), "c=IN IP4 203.0.113.10")
+	require.NotContains(t, string(res.Body()), "c=IN IP4 127.0.0.1")
+
+	// Complete the re-INVITE transaction from the peer/UAC side.
+	ack := sip.NewRequest(sip.ACK, res.Contact().Address)
+	require.NoError(t, dialog.WriteRequest(ack))
+	dialog.Hangup(ctx)
 }
 
 func TestIntegrationDialogServerRefer(t *testing.T) {
@@ -198,10 +374,10 @@ func TestIntegrationDialogServerRefer(t *testing.T) {
 		require.NoError(t, err)
 
 		go func() {
-			err := dialog.Invite(ctx, InviteClientOptions{
+			_, err := dialog.Invite(ctx, InviteClientOptions{
 				OnRefer: func(referDialog *DialogClientSession) error {
 					// referDialog.
-					if err := referDialog.Invite(ctx, InviteClientOptions{}); err != nil {
+					if _, err := referDialog.Invite(ctx, InviteClientOptions{}); err != nil {
 						return err
 					}
 					if err := referDialog.Ack(ctx); err != nil {
@@ -244,7 +420,7 @@ func TestIntegrationDialogServerRefer(t *testing.T) {
 				d.Ringing()
 				return
 			default:
-				d.Answer()
+				_, _ = d.Answer(AnswerOptions{})
 			}
 
 			<-d.Context().Done()
@@ -276,7 +452,7 @@ func TestIntegrationDialogServerRefer(t *testing.T) {
 		d := <-waitDialog
 		defer d.Hangup(ctx)
 
-		err = d.Answer()
+		_, err = d.Answer(AnswerOptions{})
 		require.NoError(t, err)
 
 		referState := make(chan int)
@@ -296,7 +472,7 @@ func TestIntegrationDialogServerRefer(t *testing.T) {
 		d := <-waitDialog
 		defer d.Hangup(ctx)
 
-		err = d.Answer()
+		_, err = d.Answer(AnswerOptions{})
 		require.NoError(t, err)
 
 		referState := make(chan int)
@@ -316,7 +492,7 @@ func TestIntegrationDialogServerRefer(t *testing.T) {
 		d := <-waitDialog
 		defer d.Hangup(ctx)
 
-		err = d.Answer()
+		_, err = d.Answer(AnswerOptions{})
 		require.NoError(t, err)
 
 		referState := make(chan int)
@@ -334,27 +510,28 @@ func TestIntegrationDialogServerRefer(t *testing.T) {
 
 func TestIntegrationDialogServerPlayback(t *testing.T) {
 	rtpBuf := newRTPWriterBuffer()
-	dialog := &DialogServerSession{
-		DialogMedia: DialogMedia{
-			mediaSession:    &media.MediaSession{Codecs: []media.Codec{media.CodecAudioUlaw}},
-			RTPPacketWriter: media.NewRTPPacketWriter(rtpBuf, media.CodecAudioUlaw),
-		},
+	med := &DialogMedia{
+		mediaSession:    &media.MediaSession{Codecs: []media.Codec{media.CodecAudioUlaw}},
+		RTPPacketWriter: media.NewRTPPacketWriter(rtpBuf, media.CodecAudioUlaw),
 	}
+	// dialog := &DialogServerSession{
+	// 	media: med,
+	// }
 
-	playback, err := dialog.PlaybackCreate()
+	playback, err := med.PlaybackCreate()
 	require.NoError(t, err)
 
-	initTS := dialog.RTPPacketWriter.InitTimestamp()
+	initTS := med.RTPPacketWriter.InitTimestamp()
 	_, err = playback.PlayFile("testdata/files/demo-echodone.wav")
 	require.NoError(t, err)
-	diffTS := dialog.RTPPacketWriter.PacketHeader.Timestamp - initTS
+	diffTS := med.RTPPacketWriter.PacketHeader.Timestamp - initTS
 	assert.Greater(t, diffTS, uint32(1000))
 
 	time.Sleep(100 * time.Millisecond) // 4 frames
-	initTS = dialog.RTPPacketWriter.InitTimestamp()
+	initTS = med.RTPPacketWriter.InitTimestamp()
 	_, err = playback.PlayFile("testdata/files/demo-echodone.wav")
 	require.NoError(t, err)
-	diffTS2 := dialog.RTPPacketWriter.PacketHeader.Timestamp - initTS
+	diffTS2 := med.RTPPacketWriter.PacketHeader.Timestamp - initTS
 	t.Log(initTS, diffTS2)
 
 	// Timestamp should be offset more than previous diff by Sleep

@@ -7,9 +7,9 @@ import (
 )
 
 type g726State struct {
-	bps    g726.BitsPerSample
-	dec    *g726.Decoder
-	enc    *g726.Encoder
+	bps g726.BitsPerSample
+	dec *g726.Decoder
+	enc *g726.Encoder
 }
 
 func newG726State(bits int) (*g726State, error) {

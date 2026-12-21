@@ -27,21 +27,25 @@ var (
 type DialogClientSession struct {
 	*sipgo.DialogClientSession
 
-	DialogMedia
+	dialogCallbacks
 
-	onReferDialog OnReferDialogFunc
-	mediaConfig   MediaConfig
+	mediaConfig MediaConfig
+	closed      atomic.Uint32
 
-	userReleasedHold bool // set by Unhold(); reject server sendonly re-hold (dial-tone reassert)
+	userReleasedHold atomic.Bool // VoIP_Server patch: set by Unhold, see handleReInvite
+}
 
-	closed atomic.Uint32
+// SetCodecs overrides the codecs offered by the following Invite.
+// VoIP_Server patch.
+func (d *DialogClientSession) SetCodecs(codecs []media.Codec) {
+	d.mediaConfig.Codecs = codecs
 }
 
 func (d *DialogClientSession) Close() error {
 	if !d.closed.CompareAndSwap(0, 1) {
 		return nil
 	}
-	e1 := d.DialogMedia.Close()
+	e1 := d.closeCallbacks()
 	e2 := d.DialogClientSession.Close()
 	return errors.Join(e1, e2)
 }
@@ -67,17 +71,11 @@ func (d *DialogClientSession) DialogSIP() *sipgo.Dialog {
 }
 
 func (d *DialogClientSession) RemoteContact() *sip.ContactHeader {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.remoteContactUnsafe()
+	return d.remoteContact(d.InviteResponse.Contact())
 }
 
 func (d *DialogClientSession) remoteContactUnsafe() *sip.ContactHeader {
-	if d.remoteContactTarget != nil {
-		// Invite update can change contact
-		return d.remoteContactTarget
-	}
-	return d.InviteResponse.Contact()
+	return d.remoteContact(d.InviteResponse.Contact())
 }
 
 // InviteClientOptions is passed on dialog client Invite with extra control over dialog
@@ -102,6 +100,10 @@ type InviteClientOptions struct {
 	Headers []sip.Header
 	// Stop on early media. ErrClientEarlyMedia will be returned
 	EarlyMediaDetect bool
+
+	// RTPNAT is media.MediaSession.RTPNAT, set before media starts
+	// Check media.RTPNAT... options
+	RTPNAT int
 }
 
 // WithAnonymousCaller sets from user Anonymous per RFC
@@ -139,11 +141,36 @@ func (o *InviteClientOptions) WithCaller(displayName string, callerID string, ho
 //
 // NOTE: It updates internal invite request so NOT THREAD SAFE.
 // If you pass originator it will use originator to set correct from header and avoid media transcoding
-func (d *DialogClientSession) Invite(ctx context.Context, opts InviteClientOptions) error {
-	if err := d.initMediaSessionFromConf(d.mediaConfig); err != nil {
-		return err
+func (d *DialogClientSession) Invite(ctx context.Context, opts InviteClientOptions) (*DialogMedia, error) {
+	conf := d.mediaConfig
+	conf.update(nil, opts.RTPNAT) // VoIP_Server patch: 0 keeps the configured RTPNAT
+
+	med := &DialogMedia{}
+	if err := med.initMediaSessionFromConf(conf); err != nil {
+		return nil, err
 	}
-	return d.invite(ctx, &d.DialogMedia, opts)
+	med.registerDialogCallbacks(&d.dialogCallbacks)
+
+	// NOTE: this can be racy
+	d.Dialog.OnState(func(s sip.DialogState) {
+		if s == sip.DialogStateEnded {
+			med.Close()
+		}
+
+		if s == sip.DialogStateConfirmed {
+			// Do some finalize on ACK?
+		}
+	})
+
+	if err := d.invite(ctx, med, opts); err != nil {
+		if errors.Is(err, ErrClientEarlyMedia) {
+			return med, err
+		}
+		med.Close()
+		return nil, err
+	}
+
+	return med, nil
 }
 
 func (d *DialogClientSession) invite(ctx context.Context, med *DialogMedia, opts InviteClientOptions) error {
@@ -176,7 +203,7 @@ func (d *DialogClientSession) invite(ctx context.Context, med *DialogMedia, opts
 		contType := origInvite.ContentType()
 		if body := origInvite.Body(); body != nil && (contType != nil && contType.Value() == "application/sdp") {
 			// apply remote SDP
-			if err := sess.RemoteSDP(body); err != nil {
+			if err := sess.RemoteSDP(body, false); err != nil {
 				return fmt.Errorf("failed to apply originator sdp: %w", err)
 			}
 			// We do not want originator to be remote side, but we want to apply codec filtering
@@ -225,38 +252,13 @@ func (d *DialogClientSession) invite(ctx context.Context, med *DialogMedia, opts
 		}
 	}
 
-	dialogCli := d.UA
-	inviteReq.AppendHeader(&dialogCli.ContactHDR)
-	inviteReq.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
-	inviteReq.SetBody(sess.LocalSDP())
-
-	// We allow changing full from header, but we need to make sure it is correctly set
-	// If users specify 'tag' parameter it is assumed that they know what they do
-	if fromHDR := inviteReq.From(); fromHDR != nil && !fromHDR.Params.Has("tag") {
-		fromHDR.Params.Add("tag", sip.GenerateTagN(16))
-	}
-
-	// Build here request
-	client := d.UA.Client
-	if err := sipgo.ClientRequestBuild(client, inviteReq); err != nil {
-		return err
-	}
-
 	// This only gets called after session established
 	med.onMediaUpdate = opts.OnMediaUpdate
+	d.dialogCallbacks.mu.Lock()
 	d.onReferDialog = opts.OnRefer
-	// reuse UDP listener
-	// Problem if listener is unspecified IP sipgo will not map this to listener
-	// Code below only works if our bind host is specified
-	// For now let SIPgo create 1 UDP connection and it will reuse it
-	// via := inviteReq.Via()
-	// if via.Host == "" {
-	// }
-	err := d.DialogClientSession.Invite(ctx, func(c *sipgo.Client, req *sip.Request) error {
-		// Do nothing
-		return nil
-	})
-	if err != nil {
+	d.dialogCallbacks.mu.Unlock()
+
+	if err := d.doInvite(ctx, d.sections.completeSDP(sess.LocalSDP(false))); err != nil {
 		// sess.Close()
 		return err
 	}
@@ -267,16 +269,52 @@ func (d *DialogClientSession) invite(ctx context.Context, med *DialogMedia, opts
 	}
 
 	if opts.EarlyMediaDetect {
-		return d.waitAnswerEarly(ctx, &d.DialogMedia, ansOpts)
+		return d.waitAnswerEarly(ctx, med, ansOpts)
 	}
 
-	return d.waitAnswer(ctx, &d.DialogMedia, ansOpts)
+	return d.waitAnswer(ctx, med, ansOpts)
+}
+
+func (d *DialogClientSession) doInvite(ctx context.Context, sd []byte) error {
+	inviteReq := d.InviteRequest
+
+	// We have to manually do INVITE
+	dialogCli := d.UA
+	inviteReq.AppendHeader(&dialogCli.ContactHDR)
+	inviteReq.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	inviteReq.SetBody(sd)
+
+	// We allow changing full from header, but we need to make sure it is correctly set
+	if fromHDR := inviteReq.From(); fromHDR != nil {
+		fromHDR.Params.Add("tag", sip.GenerateTagN(16))
+	}
+
+	// Build here request
+	client := d.UA.Client
+	if err := sipgo.ClientRequestBuild(client, inviteReq); err != nil {
+		return err
+	}
+
+	// This only gets called after session established
+	// d.onMediaUpdate = opts.OnMediaUpdate
+	err := d.DialogClientSession.Invite(ctx, func(c *sipgo.Client, req *sip.Request) error {
+		// Do nothing
+		return nil
+	})
+	if err != nil {
+		// sess.Close()
+		return err
+	}
+	return nil
 }
 
 // WaitAnswer waits dialog on answer. It should only be used if you have error Invite but still want to continue
 // ex. ErrClientEarlyMedia was returned but you want to proceed with answering
-func (d *DialogClientSession) WaitAnswer(ctx context.Context, opts sipgo.AnswerOptions) error {
-	return d.waitAnswer(ctx, &d.DialogMedia, opts)
+func (d *DialogClientSession) WaitAnswer(ctx context.Context, med *DialogMedia, opts sipgo.AnswerOptions) error {
+	if med == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	return d.waitAnswer(ctx, med, opts)
 }
 
 func (d *DialogClientSession) waitAnswerEarly(ctx context.Context, med *DialogMedia, opts sipgo.AnswerOptions) error {
@@ -308,8 +346,9 @@ func (d *DialogClientSession) waitAnswerEarly(ctx context.Context, med *DialogMe
 		if remoteSDP == nil {
 			return nil
 		}
+		d.sections.setPeerSDP(remoteSDP)
 
-		if err := sess.RemoteSDP(remoteSDP); err != nil {
+		if err := sess.RemoteSDP(remoteSDP, true); err != nil {
 			return err
 		}
 
@@ -336,7 +375,13 @@ func (d *DialogClientSession) waitAnswerEarly(ctx context.Context, med *DialogMe
 }
 
 func (d *DialogClientSession) waitAnswer(ctx context.Context, med *DialogMedia, opts sipgo.AnswerOptions) error {
-	if err := d.DialogClientSession.WaitAnswer(ctx, opts); err != nil {
+	err := d.DialogClientSession.WaitAnswer(ctx, opts)
+	// VoIP_Server patch: sipgo stops after ten responses, which a phone that repeats
+	// 180 Ringing reaches while it is still ringing. The transaction is alive: keep waiting.
+	for err != nil && strings.Contains(err.Error(), "more than 10 responses") {
+		err = d.DialogClientSession.WaitAnswer(ctx, opts)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -344,6 +389,7 @@ func (d *DialogClientSession) waitAnswer(ctx context.Context, med *DialogMedia, 
 	if remoteSDP == nil {
 		return fmt.Errorf("no SDP in response")
 	}
+	d.sections.setPeerSDP(remoteSDP)
 
 	if err := d.applyRemoteSDP(med, remoteSDP); err != nil {
 		// Terminate call. Call must be ACK before doing BYE
@@ -364,7 +410,7 @@ func (d *DialogClientSession) applyRemoteSDP(med *DialogMedia, remoteSDP []byte)
 		return err
 	}
 
-	if err := sess.RemoteSDP(remoteSDP); err != nil {
+	if err := sess.RemoteSDP(remoteSDP, true); err != nil {
 		return err
 	}
 
@@ -394,15 +440,11 @@ func (d *DialogClientSession) Ack(ctx context.Context) error {
 		return err
 	}
 
-	// NOTE it generally advisable todo this after successfull ACK:
-	// Server may not even listen yet as it is waiting for ACK
-	if d.mediaSession != nil {
-		if err := d.mediaSession.Finalize(); err != nil {
-			return err
-		}
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker == nil {
+		return nil
 	}
-
-	return nil
+	return mediaHanshaker.onFinalize(ctx)
 }
 
 // AckLate sends ACK with media. Use this in combination with late(delay) offer
@@ -443,10 +485,21 @@ func (d *DialogClientSession) ack(ctx context.Context, remoteTarget sip.Uri, bod
 
 // ReInvite sends new invite based on current media session
 func (d *DialogClientSession) ReInvite(ctx context.Context) error {
-	d.mu.Lock()
-	sdp := d.mediaSession.LocalSDP()
-	contact := d.remoteContactUnsafe()
-	d.mu.Unlock()
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	sdp, err := mediaHanshaker.onLocalSDP(ctx, false, "")
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			d.dialogCallbacks.abortMedia()
+		}
+	}()
+	contact := d.RemoteContact()
 
 	req := sip.NewRequest(sip.INVITE, contact.Address)
 	req.AppendHeader(d.InviteRequest.Contact())
@@ -457,14 +510,12 @@ func (d *DialogClientSession) ReInvite(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-
-	cont := res.Contact()
-	if cont == nil {
-		return fmt.Errorf("no contact header present")
+	if err := mediaHanshaker.onRemoteSDP(ctx, res.Body(), true); err != nil {
+		return err
 	}
-
-	ack := sip.NewRequest(sip.ACK, cont.Address)
-	return d.WriteRequest(ack)
+	d.setRemoteContact(res.Contact())
+	committed = true
+	return nil
 }
 
 func (d *DialogClientSession) reInviteDo(ctx context.Context, req *sip.Request) (*sip.Response, error) {
@@ -502,7 +553,15 @@ func (d *DialogClientSession) reInviteDo(ctx context.Context, req *sip.Request) 
 		}
 
 		// Now do ACK on new Contact
-		if err := d.ack(ctx, res.Contact().Address, nil); err != nil {
+		// VoIP_Server patch: Contact is mandatory in a 2xx to INVITE, but do not crash
+		// on a peer leaving it out.
+		cont := res.Contact()
+		if cont == nil {
+			if cont = d.RemoteContact(); cont == nil {
+				return res, fmt.Errorf("reinvite: no remote target")
+			}
+		}
+		if err := d.ack(ctx, cont.Address, nil); err != nil {
 			return res, err
 		}
 
@@ -510,47 +569,13 @@ func (d *DialogClientSession) reInviteDo(ctx context.Context, req *sip.Request) 
 	}
 }
 
-// reInviteMediaSession updates with full new media session
-// media MUST BE Forked
-func (d *DialogClientSession) reInviteMediaSession(ctx context.Context, ms *media.MediaSession) error {
-	sdp := ms.LocalSDP()
-
-	// NOTE: we do not change original invite request
-	d.mu.Lock()
-	contact := d.remoteContactUnsafe()
-	d.mu.Unlock()
-
-	req := sip.NewRequest(sip.INVITE, contact.Address)
-	req.AppendHeader(d.InviteRequest.Contact())
-	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
-	req.SetBody(sdp)
-
-	res, err := d.reInviteDo(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	// Save new remote target contact and update media
-	return func() error {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		d.remoteContactTarget = res.Contact()
-
-		remoteSDP := res.Body()
-		if err := ms.RemoteSDP(remoteSDP); err != nil {
-			return fmt.Errorf("sdp update media remote SDP applying failed: %w", err)
-		}
-
-		return d.mediaUpdateUnsafe(ms)
-	}()
-}
-
 // reInvites withs empty SDP are way to keep alive or do some post media update after receiving offer on 2xx
 func (d *DialogClientSession) reInviteKeepAlive(ctx context.Context) error {
 	// NOTE: we do not change original invite request
-	d.mu.Lock()
-	contact := d.remoteContactUnsafe()
-	d.mu.Unlock()
+	if d.mediaHanshakerLocked() == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	contact := d.RemoteContact()
 
 	req := sip.NewRequest(sip.INVITE, contact.Address)
 	req.AppendHeader(d.InviteRequest.Contact())
@@ -561,9 +586,7 @@ func (d *DialogClientSession) reInviteKeepAlive(ctx context.Context) error {
 	}
 
 	// Save new remote target contact
-	d.mu.Lock()
-	d.remoteContactTarget = res.Contact()
-	d.mu.Unlock()
+	d.setRemoteContact(res.Contact())
 
 	return nil
 }
@@ -587,23 +610,26 @@ type ReferClientOptions struct {
 }
 
 func (d *DialogClientSession) ReferOptions(ctx context.Context, referTo sip.Uri, opts ReferClientOptions) error {
-	d.mu.Lock()
-	cont := d.remoteContactUnsafe()
+	cont := d.RemoteContact()
+	d.dialogCallbacks.mu.Lock()
 	if opts.OnNotify != nil {
 		d.onReferNotify = opts.OnNotify
 	}
-	d.mu.Unlock()
+	d.dialogCallbacks.mu.Unlock()
 	return dialogRefer(ctx, d, cont.Address, referTo, d.InviteResponse.Contact().Address, opts.Headers...)
 }
 
 func (d *DialogClientSession) handleReferNotify(req *sip.Request, tx sip.ServerTransaction) {
-	dialogHandleReferNotify(d, req, tx)
+	d.dialogCallbacks.mu.Lock()
+	onReferNotify := d.onReferNotify
+	d.dialogCallbacks.mu.Unlock()
+	dialogHandleReferNotify(d, req, tx, onReferNotify)
 }
 
 func (d *DialogClientSession) handleRefer(dg *Diago, req *sip.Request, tx sip.ServerTransaction) {
-	d.mu.Lock()
+	d.dialogCallbacks.mu.Lock()
 	onRefDialog := d.onReferDialog
-	d.mu.Unlock()
+	d.dialogCallbacks.mu.Unlock()
 	if onRefDialog == nil {
 		tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptable, "Not Acceptable", nil))
 		return
@@ -617,39 +643,55 @@ func (d *DialogClientSession) handleReInvite(req *sip.Request, tx sip.ServerTran
 		return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request - "+err.Error(), nil))
 	}
 
-	d.mu.Lock()
-	released := d.userReleasedHold
-	d.mu.Unlock()
-	if released && req.Body() != nil {
+	// VoIP_Server patch: after Unhold, a sendonly offer from the PBX is the dial tone
+	// of a hold that has ended; accepting it would put the call on hold again.
+	if d.userReleasedHold.Load() {
 		if dir := sdpOfferDirection(req.Body()); dir == sdp.ModeSendonly || dir == sdp.ModeInactive {
 			return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptable, "Not Acceptable", nil))
 		}
 	}
 
-	return d.handleMediaUpdate(req, tx, d.InviteRequest.Contact())
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker != nil {
+		d.setRemoteContact(req.Contact())
+		if err := mediaHanshaker.onRemoteSDP(d.Context(), req.Body(), false); err != nil {
+			return errors.Join(
+				err,
+				tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)),
+			)
+		}
+		localSDP, err := mediaHanshaker.onLocalSDP(d.Context(), true, "")
+		if err != nil {
+			d.dialogCallbacks.abortMedia()
+			return errors.Join(
+				err,
+				tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)),
+			)
+		}
+		res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", localSDP)
+		res.AppendHeader(d.InviteRequest.Contact())
+		res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		if err := tx.Respond(res); err != nil {
+			d.dialogCallbacks.abortMedia()
+			return err
+		}
+		return nil
+	}
+
+	return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptable, "Not Acceptable", nil))
 }
 
 func (d *DialogClientSession) handleReInviteACK(req *sip.Request, tx sip.ServerTransaction) error {
-	// Check do we need to handle Late Offer from ACK and update media
-	body := req.Body()
-	if body != nil {
-		// Update media session state under lock, but invoke the app callback after unlock to avoid deadlocks.
-		d.mu.Lock()
-		err := d.sdpUpdateUnsafe(body)
-		onMediaUpdate := d.onMediaUpdate
-		d.mu.Unlock()
-		if err != nil {
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker == nil {
+		return nil
+	}
+	if body := req.Body(); body != nil {
+		if err := mediaHanshaker.onRemoteSDP(d.Context(), body, true); err != nil {
 			return err
 		}
-
-		if onMediaUpdate != nil {
-			onMediaUpdate(d.Media())
-		}
 	}
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.mediaSession.Finalize()
+	return mediaHanshaker.onFinalize(d.Context())
 }
 
 func (d *DialogClientSession) readSIPInfoDTMF(req *sip.Request, tx sip.ServerTransaction) error {
@@ -657,35 +699,81 @@ func (d *DialogClientSession) readSIPInfoDTMF(req *sip.Request, tx sip.ServerTra
 }
 
 func (d *DialogClientSession) Hold(ctx context.Context) error {
-	d.mu.Lock()
-	d.userReleasedHold = false
-	d.mu.Unlock()
-
-	m := d.MediaSession().Fork()
-	m.Mode = sdp.ModeSendonly
-	if err := d.reInviteMediaSession(ctx, m); err != nil {
+	d.userReleasedHold.Store(false)
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	if err := d.reInviteMode(ctx, mediaHanshaker, sdp.ModeSendonly); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (d *DialogClientSession) Unhold(ctx context.Context) error {
-	d.mu.Lock()
-	d.userReleasedHold = true
-	d.mu.Unlock()
-
-	m := d.MediaSession().Fork()
-	m.Mode = sdp.ModeSendrecv
-	if err := d.reInviteMediaSession(ctx, m); err != nil {
+	d.userReleasedHold.Store(true)
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	if err := d.reInviteMode(ctx, mediaHanshaker, sdp.ModeSendrecv); err != nil {
 		return err
 	}
 	return nil
 }
 
+func (d *DialogClientSession) reInviteMode(
+	ctx context.Context,
+	mediaHanshaker mediaHanshaker,
+	mode string,
+) error {
+	sdp, err := mediaHanshaker.onLocalSDP(ctx, false, mode)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			d.dialogCallbacks.abortMedia()
+		}
+	}()
+	contact := d.RemoteContact()
+
+	req := sip.NewRequest(sip.INVITE, contact.Address)
+	req.AppendHeader(d.InviteRequest.Contact())
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody(sdp)
+
+	res, err := d.reInviteDo(ctx, req)
+	if err != nil {
+		return err
+	}
+	if err := mediaHanshaker.onRemoteSDP(ctx, res.Body(), true); err != nil {
+		return err
+	}
+	d.setRemoteContact(res.Contact())
+	committed = true
+	return nil
+}
+
 // ReInviteMediaMode sends an in-dialog re-INVITE with the given SDP direction.
-// Used to simulate real-phone SDP churn (e.g. sendrecv refresh during hold setup).
+// VoIP_Server patch: lets tests send the SDP churn of real phones.
 func (d *DialogClientSession) ReInviteMediaMode(ctx context.Context, mode string) error {
-	m := d.MediaSession().Fork()
-	m.Mode = mode
-	return d.reInviteMediaSession(ctx, m)
+	mediaHanshaker := d.mediaHanshakerLocked()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	return d.reInviteMode(ctx, mediaHanshaker, mode)
+}
+
+// sdpOfferDirection returns the audio direction of an SDP body.
+func sdpOfferDirection(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	sd := make(sdp.SessionDescription)
+	if err := sdp.Unmarshal(sdp.Audio(body), &sd); err != nil {
+		return ""
+	}
+	return sd.MediaDirection()
 }

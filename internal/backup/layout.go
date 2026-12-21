@@ -10,17 +10,17 @@ const FormatVersion = 1
 
 // Layout holds resolved on-disk paths for backup and restore.
 type Layout struct {
-	CfgDir         string
-	ConfigPath     string
-	ExtensionsDir  string
-	DatabasePath   string
-	MOHDir         string
-	PhonebookDir   string
-	ConfigRel      string // path in archive, e.g. config.toml
-	DatabaseRel    string // e.g. data/pbx.db
-	ExtensionsRel  string // e.g. extensions
-	MOHRel         string // e.g. assets/moh
-	PhonebookRel   string // e.g. phonebook
+	CfgDir        string
+	ConfigPath    string
+	ExtensionsDir string
+	DatabasePath  string
+	MOHDir        string
+	PhonebookDir  string
+	ConfigRel     string // path in archive, e.g. config.toml
+	DatabaseRel   string // e.g. data/pbx.db
+	ExtensionsRel string // e.g. extensions
+	MOHRel        string // e.g. assets/moh
+	PhonebookRel  string // e.g. phonebook
 }
 
 // LayoutFrom resolves paths relative to the directory containing config.toml.

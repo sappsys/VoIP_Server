@@ -27,7 +27,7 @@ func TestPCMJitterBufferPrefill(t *testing.T) {
 	if j.popFrame(160) != nil {
 		t.Fatal("expected empty before prefill")
 	}
-	samples := make([]int16, minPCMSamples)
+	samples := make([]int16, jitterPrefill)
 	j.push(samples)
 	if j.popFrame(160) == nil {
 		t.Fatal("expected frame after prefill")

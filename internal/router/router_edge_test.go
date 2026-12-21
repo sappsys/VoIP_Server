@@ -8,8 +8,8 @@ func TestRouteDialEdgeCases(t *testing.T) {
 		ParkRetrieve: "*88", DNDActivate: "*78", DNDDeactivate: "*79",
 	}
 	cases := []struct {
-		dial string
-		kind Kind
+		dial   string
+		kind   Kind
 		target string
 	}{
 		{"*88", KindParkRetrieve, ""},

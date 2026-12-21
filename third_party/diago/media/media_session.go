@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,15 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
 )
+
+// RTPTracer receives decoded RTP packets when RTPDebug is enabled.
+//
+// Traces run synchronously on the media path. Implementations must not block
+// and must clone packets that are retained after the method returns.
+type RTPTracer interface {
+	RTPTraceRead(laddr string, raddr string, packet *rtp.Packet)
+	RTPTraceWrite(laddr string, raddr string, packet *rtp.Packet)
+}
 
 var (
 	// RTPPortStart and RTPPortEnd allows defining rtp port range for media
@@ -35,6 +45,7 @@ var (
 
 	RTPDebug  = false
 	RTCPDebug = false
+	rtpTracer RTPTracer
 
 	// RTPProfileSAVPDisable disables offering RTP/SAVP and keeps standard RTP/AVP for backward compatibilit needs
 	//
@@ -51,18 +62,41 @@ var (
 	SDPCodecPreferLocalOrder int = 0
 )
 
-func logRTPRead(m *MediaSession, raddr net.Addr, p *rtp.Packet) {
-	if RTPDebug {
-		s := raddr.String()
+// RTPDebugTracer sets the tracer used when RTPDebug is enabled.
+// Passing nil restores the default RTP debug logging.
+// It must be called before RTP traffic starts.
+func RTPDebugTracer(t RTPTracer) {
+	rtpTracer = t
+}
 
-		DefaultLogger().Debug(fmt.Sprintf("RTP read %s < %s:\n%s", m.Laddr.String(), s, p.String()))
+func logRTPRead(m *MediaSession, raddr net.Addr, p *rtp.Packet) {
+	if !RTPDebug {
+		return
 	}
+
+	laddr := m.Laddr.String()
+	raddrStr := raddr.String()
+	if rtpTracer != nil {
+		rtpTracer.RTPTraceRead(laddr, raddrStr, p)
+		return
+	}
+
+	DefaultLogger().Debug(fmt.Sprintf("RTP read %s < %s:\n%s", laddr, raddrStr, p.String()))
 }
 
 func logRTPWrite(m *MediaSession, p *rtp.Packet) {
-	if RTPDebug {
-		DefaultLogger().Debug(fmt.Sprintf("RTP write %s > %s:\n%s", m.Laddr.String(), m.Raddr.String(), p.String()))
+	if !RTPDebug {
+		return
 	}
+
+	laddr := m.Laddr.String()
+	raddr := m.Raddr.String()
+	if rtpTracer != nil {
+		rtpTracer.RTPTraceWrite(laddr, raddr, p)
+		return
+	}
+
+	DefaultLogger().Debug(fmt.Sprintf("RTP write %s > %s:\n%s", laddr, raddr, p.String()))
 }
 
 func logRTCPRead(m *MediaSession, pkts []rtcp.Packet) {
@@ -98,7 +132,8 @@ type MediaSession struct {
 	// 1. make this list of codecs as we need to match also sample rate and ptime
 	// 2. rtp session when matching incoming packet sample rate for RTCP should use this
 
-	// Codecs are initial list of Codecs that would be used in SDP generation
+	// Codecs are the configured local capabilities used to negotiate SDP.
+	// Negotiation leaves this list unchanged; CommonCodecs returns the result.
 	Codecs []Codec
 
 	sdp []byte
@@ -122,17 +157,19 @@ type MediaSession struct {
 	// mode set after negotiation
 	mode string
 
-	// filterCodecs is common list of codecs after negotiation
+	// filterCodecs is the common list of codecs with the remote payload mappings.
 	filterCodecs []Codec
-	rtpConn      net.PacketConn
-	rtcpConn     net.PacketConn
-	rtcpRaddr    net.UDPAddr
-	writeRTPBuf  []byte
+
+	rtpConn     net.PacketConn
+	rtcpConn    net.PacketConn
+	rtcpRaddr   net.UDPAddr
+	writeRTPBuf []byte
 
 	// SRTP
 	localCtxSRTP  *srtp.Context
-	remoteCtxSRTP *srtp.Context
+	remoteCtxSRTP *srtpReceiver
 	srtpRemoteTag int
+	localSDES     sdesInline
 
 	// RTP NAT enables handling RTP behind NAT. Checkout also RTPSourceLock
 	RTPNAT          int // 0 - disabled, 1 - Learn source change (RTP Symetric)
@@ -236,8 +273,24 @@ func (s *MediaSession) InitWithSDP(localSDP []byte) error {
 	return nil
 }
 
+// readStopped holds the RTP connections whose reads StopRTP stopped.
+// VoIP_Server patch: a session swap wakes its reader with a deadline too, and must
+// not clear this one (see RTPPacketReader.readRTP).
+var readStopped sync.Map // net.PacketConn -> struct{}
+
+func connReadStopped(c net.PacketConn) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := readStopped.Load(c)
+	return ok
+}
+
 func (s *MediaSession) StopRTP(rw int8, dur time.Duration) error {
 	t := time.Now().Add(dur)
+	if s.rtpConn != nil && (rw&1 > 0 || rw&2 == 0) {
+		readStopped.Store(s.rtpConn, struct{}{})
+	}
 	if rw&1 > 0 {
 		//Read stop
 		return s.rtpConn.SetReadDeadline(t)
@@ -250,6 +303,9 @@ func (s *MediaSession) StopRTP(rw int8, dur time.Duration) error {
 }
 
 func (s *MediaSession) StartRTP(rw int8) error {
+	if s.rtpConn != nil && (rw&1 > 0 || rw&2 == 0) {
+		readStopped.Delete(s.rtpConn)
+	}
 	if rw&1 > 0 {
 		return s.rtpConn.SetReadDeadline(time.Time{})
 	}
@@ -260,10 +316,11 @@ func (s *MediaSession) StartRTP(rw int8) error {
 }
 
 // Fork is special call to be used in case when there is session update
-// It preserves pointer to same conneciton but rest is removed
+// It preserves connections and negotiated SDES contexts for media updates.
 func (s *MediaSession) Fork() *MediaSession {
 	cp := MediaSession{
 		Laddr:          s.Laddr, // TODO clone it although it is read only
+		ExternalIP:     slices.Clone(s.ExternalIP),
 		rtpConn:        s.rtpConn,
 		rtcpConn:       s.rtcpConn,
 		Codecs:         slices.Clone(s.Codecs),
@@ -274,12 +331,19 @@ func (s *MediaSession) Fork() *MediaSession {
 		sessionVersion: s.sessionVersion,
 		DTLSConf:       s.DTLSConf,
 	}
-	// Preserve symmetric-RTP learned endpoints across re-INVITE forks.
+	// VoIP_Server patch: keep the symmetric-RTP addresses learned behind NAT.
 	if a := s.learnedRTPFrom.Load(); a != nil {
 		cp.learnedRTPFrom.Store(a)
 	}
 	if a := s.learnedRTCPFrom.Load(); a != nil {
 		cp.learnedRTCPFrom.Store(a)
+	}
+	if s.SecureRTP == 1 {
+		cp.SecureRTP, cp.SRTPAlg = s.SecureRTP, s.SRTPAlg
+		cp.Raddr, cp.remoteProto = s.Raddr, s.remoteProto
+		cp.localCtxSRTP, cp.localSDES = s.localCtxSRTP, s.localSDES
+		cp.remoteCtxSRTP = s.remoteCtxSRTP
+		cp.srtpRemoteTag = s.srtpRemoteTag
 	}
 	return &cp
 }
@@ -293,6 +357,7 @@ func (s *MediaSession) Close() error {
 
 	if s.rtpConn != nil {
 		e2 = s.rtpConn.Close()
+		readStopped.Delete(s.rtpConn)
 	}
 	return errors.Join(e1, e2)
 }
@@ -308,9 +373,9 @@ func (s *MediaSession) SetRemoteAddr(raddr *net.UDPAddr) {
 	}
 }
 
-// LocalSDP generates SDP based on local settings and remote SDP
+// LocalSDP generates an offer when answered is false, or an answer when true.
 // It should never be called in parallel to RemoteSDP, as it is expected serial process
-func (s *MediaSession) LocalSDP() []byte {
+func (s *MediaSession) LocalSDP(answered bool) []byte {
 	if len(s.sdp) > 0 {
 		// If media session is static then just return sdp.
 		return s.sdp
@@ -324,7 +389,7 @@ func (s *MediaSession) LocalSDP() []byte {
 	}
 
 	codecs := s.Codecs
-	if len(s.filterCodecs) > 0 {
+	if answered && len(s.filterCodecs) > 0 {
 		codecs = s.filterCodecs
 	}
 
@@ -335,28 +400,32 @@ func (s *MediaSession) LocalSDP() []byte {
 		// or when the peer actually offered SRTP
 		if s.Raddr.IP == nil || s.remoteCtxSRTP != nil {
 			err := func() error {
-				// TODO detect algorithm
-				profile := srtp.ProtectionProfile(s.SRTPAlg)
-				keysalt, keyLen, err := generateMasterKeySalt(profile)
-				if err != nil {
-					return err
+				if s.localCtxSRTP != nil {
+					localSDES = s.localSDES
+				} else {
+					// TODO detect algorithm
+					profile := srtp.ProtectionProfile(s.SRTPAlg)
+					keysalt, keyLen, err := generateMasterKeySalt(profile)
+					if err != nil {
+						return err
+					}
+					masterKey, masterSalt := keysalt[:keyLen], keysalt[keyLen:]
+
+					inline := base64.StdEncoding.EncodeToString(keysalt)
+					localSDES = sdesInline{
+						alg:    srtpProfileString(profile),
+						base64: inline,
+						tag:    1,
+					}
+
+					ctx, err := srtp.CreateContext(masterKey, masterSalt, profile)
+					if err != nil {
+						return fmt.Errorf("CreateContext failed: %v", err)
+					}
+
+					s.localCtxSRTP = ctx
+					s.localSDES = localSDES
 				}
-				masterKey, masterSalt := keysalt[:keyLen], keysalt[keyLen:]
-
-				inline := base64.StdEncoding.EncodeToString(keysalt)
-				localSDES = sdesInline{
-					alg:    srtpProfileString(profile),
-					base64: inline,
-					tag:    1,
-				}
-
-				ctx, err := srtp.CreateContext(masterKey, masterSalt, profile)
-				if err != nil {
-					return fmt.Errorf("CreateContext failed: %v", err)
-				}
-
-				s.localCtxSRTP = ctx
-
 				if s.srtpRemoteTag > 0 {
 					// Match remote tag if exists
 					localSDES.tag = s.srtpRemoteTag
@@ -380,7 +449,7 @@ func (s *MediaSession) LocalSDP() []byte {
 		rtpProfile = "UDP/TLS/RTP/SAVP"
 		dtlsSet = &dtlsSetup{
 			setup:        "active",
-			fingerprints: make([]sdpFingerprints, len(s.DTLSConf.Certificates)),
+			fingerprints: make([]DTLSFingerprint, len(s.DTLSConf.Certificates)),
 		}
 		if s.Raddr.IP != nil {
 			// We do have remote IP, so probably we are server
@@ -407,16 +476,18 @@ func (s *MediaSession) LocalSDP() []byte {
 				DefaultLogger().Error("Failed to generate dtls certificate fingerprint", "error", err)
 				continue
 			}
-			dtlsSet.fingerprints[i] = sdpFingerprints{
-				fingerprint: fingerprint,
-				alg:         "SHA-256",
+			dtlsSet.fingerprints[i] = DTLSFingerprint{
+				Value:     fingerprint,
+				Algorithm: "SHA-256",
 			}
 		}
 
 	}
 
 	if s.sessionID == 0 {
-		s.sessionID = GetCurrentNTPTimestamp()
+		// Use NTP seconds for the SDP o= session id (mainstream practice); the full 64-bit
+		// NTP value exceeds int64 when parsed as signed, breaking strict peers (488).
+		s.sessionID = GetCurrentNTPTimestamp() >> 32
 		s.sessionVersion = s.sessionID
 	} else {
 		s.sessionVersion++
@@ -431,50 +502,13 @@ func (s *MediaSession) LocalSDP() []byte {
 	return generateSDPForAudio(s.sessionID, s.sessionVersion, rtpProfile, ip, connIP, rtpPort, mode, codecs, localSDES, dtlsSet)
 }
 
-// SetNegotiatedMode overrides the direction used for ReadRTP/WriteRTP after an offer/answer.
-// Used when phone hold answers recvonly but the server must inject dial tone without a
-// racing follow-up re-INVITE.
-func (s *MediaSession) SetNegotiatedMode(mode string) {
-	if s == nil || mode == "" {
-		return
-	}
-	s.mode = mode
-}
-
-// RestorePrimaryCodec moves the given codec to the front of filterCodecs so bridging
-// resumes on the same codec as before hold/unhold SDP churn.
-func (s *MediaSession) RestorePrimaryCodec(c Codec) {
-	if s == nil || c.Name == "" {
-		return
-	}
-	common := s.filterCodecs
-	if len(common) == 0 {
-		common = s.Codecs
-	}
-	filter := make([]Codec, 0, len(common))
-	for _, x := range common {
-		if x.PayloadType == c.PayloadType && x.Name == c.Name {
-			filter = append(filter, x)
-			break
-		}
-	}
-	for _, x := range common {
-		if x.PayloadType == c.PayloadType && x.Name == c.Name {
-			continue
-		}
-		filter = append(filter, x)
-	}
-	if len(filter) > 0 {
-		s.filterCodecs = filter
-	}
-}
-
-// RemoteSDP applies remote SDP.
+// RemoteSDP applies an answer when offered is true, or an offer when false.
 // NOTE: It must called ONCE or single thread while negotiation happening.
 // For multi negotiation Fork Must be called before
-func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
+func (s *MediaSession) RemoteSDP(sdpReceived []byte, offered bool) error {
 	sd := sdp.SessionDescription{}
-	if err := sdp.Unmarshal(sdpReceived, &sd); err != nil {
+	// VoIP_Server patch: the attributes of all sections would be mixed up otherwise.
+	if err := sdp.Unmarshal(sdp.Audio(sdpReceived), &sd); err != nil {
 		return fmt.Errorf("fail to parse received SDP: %w", err)
 	}
 
@@ -488,7 +522,6 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 	//    different entity.  In that case, the version number in the "o=" line
 	//    of the answer is unrelated to the version number in the o line of the
 	//    offer.
-	answerer := s.sessionID == 0
 	if s.sessionID != si.SessionID {
 		s.sessionID = si.SessionID
 		s.sessionVersion = si.SessionVersion + 1
@@ -503,7 +536,7 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 	}
 
 	// Confirm it is supported profile
-	secureRequest := false
+	secureRequest := s.SecureRTP == 1 && s.remoteCtxSRTP != nil
 	switch md.Proto {
 	case "RTP/AVP":
 	case "RTP/SAVP":
@@ -541,7 +574,7 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 	// 	  no reason to change it, the ordering of codecs in the answer be 8,
 	//    48, and not 48, 8.  This helps assure that the same codec is used in
 	//    both directions.
-	if s.updateRemoteCodecs(codecs[:n], answerer) == 0 {
+	if s.updateRemoteCodecs(codecs[:n], !offered) == 0 {
 		return fmt.Errorf("no supported codecs found")
 	}
 
@@ -549,13 +582,18 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 	if err != nil {
 		return err
 	}
-	s.SetRemoteAddr(&net.UDPAddr{IP: ci.IP, Port: md.Port})
+	if ci.NetworkType != "IN" || (ci.AddressType != "IP4" && ci.AddressType != "IP6") || ci.IP == nil {
+		return fmt.Errorf("unsupported SDP connection address")
+	}
+	remoteAddr := net.UDPAddr{IP: ci.IP, Port: md.Port}
 
 	// Check mode for media direction
 	mode := sd.MediaDirection()
 	s.mode = negotiateMediaDirection(mode, s.Mode)
 
-	// Check for SDES
+	// Commit receive-key changes only after validating the offer.
+	remoteTag, remoteKey := 0, ""
+	var remoteContext *srtp.Context
 	for _, v := range attrs {
 		if strings.HasPrefix(v, "crypto:") {
 			vals := strings.Split(v, " ")
@@ -564,7 +602,8 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 			}
 			// Parse crypto tag
 			tagString := strings.TrimPrefix(vals[0], "crypto:")
-			if s.srtpRemoteTag, err = strconv.Atoi(tagString); err != nil {
+			tag, err := strconv.Atoi(tagString)
+			if err != nil {
 				return fmt.Errorf("bad crypto tag in %q", v)
 			}
 
@@ -581,6 +620,13 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 			}
 
 			inline := strings.TrimPrefix(vals[2], "inline:")
+			remoteTag, remoteKey = tag, inline
+			if s.remoteCtxSRTP != nil && s.remoteCtxSRTP.hasKey(inline) {
+				if !s.Raddr.IP.Equal(remoteAddr.IP) || s.Raddr.Port != remoteAddr.Port {
+					return fmt.Errorf("SDES address change requires a new key")
+				}
+				break
+			}
 
 			keyBytes, err := base64.StdEncoding.DecodeString(inline)
 			if err != nil {
@@ -597,17 +643,22 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 			if err != nil {
 				return fmt.Errorf("CreateContext failed: %v", err)
 			}
-			s.remoteCtxSRTP = ctx
+			remoteContext = ctx
 
 			break
 		}
 
 	}
 
+	if secureRequest && remoteKey == "" {
+		return fmt.Errorf("remote requested secure RTP, but no context is created proto=%s", md.Proto)
+	}
+	s.SetRemoteAddr(&remoteAddr)
+
 	// Check for DTLS
 	if len(s.DTLSConf.Certificates) > 0 || s.SecureRTP == 2 {
 		setup := ""
-		fingerprints := make([]sdpFingerprints, 0, 1) // at least must be 1
+		fingerprints := make([]DTLSFingerprint, 0, 1) // at least must be 1
 		for _, v := range attrs {
 			if strings.HasPrefix(v, "setup:") {
 				setup = strings.TrimSpace(v[len("setup:"):])
@@ -623,9 +674,9 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 				alg := vals[0]
 				fp := vals[1]
 				// TODO fingerprint validation
-				fingerprints = append(fingerprints, sdpFingerprints{
-					alg:         alg,
-					fingerprint: fp,
+				fingerprints = append(fingerprints, DTLSFingerprint{
+					Algorithm: alg,
+					Value:     fp,
 				})
 			}
 		}
@@ -713,14 +764,12 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 			}
 
 			// s.localCtxSRTP, err = srtp.CreateContext(serverKey, serverSalt, p)
-			s.remoteCtxSRTP, err = srtp.CreateContext(serverKey, serverSalt, p)
+			remoteContext, err := srtp.CreateContext(serverKey, serverSalt, p)
 			if err != nil {
 				return fmt.Errorf("failed to create SRTP context: %w", err)
 			}
 
-			if s.localCtxSRTP == nil && s.remoteCtxSRTP == nil {
-				panic("no context setup")
-			}
+			s.remoteCtxSRTP = newSRTPReceiver(remoteContext)
 
 			DefaultLogger().Debug("DTLS SRTP setuped")
 			return nil
@@ -730,12 +779,21 @@ func (s *MediaSession) RemoteSDP(sdpReceived []byte) error {
 	// Offerer path: we called LocalSDP() before RemoteSDP(), so localCtxSRTP
 	// may already be set. If the remote answer has no crypto, clear it to
 	// avoid sending encrypted RTP to a peer expecting plaintext.
-	if s.localCtxSRTP != nil && s.remoteCtxSRTP == nil && !secureRequest {
+	if s.localCtxSRTP != nil && remoteKey == "" && !secureRequest {
 		s.localCtxSRTP = nil
+		s.localSDES = sdesInline{}
 	}
 
-	if secureRequest && s.remoteCtxSRTP == nil {
-		return fmt.Errorf("remote requested secure RTP, but no context is created proto=%s", md.Proto)
+	if remoteKey != "" {
+		if remoteContext != nil {
+			if s.remoteCtxSRTP == nil {
+				s.remoteCtxSRTP = newSRTPReceiver(remoteContext)
+				s.remoteCtxSRTP.currentKey = remoteKey
+			} else {
+				s.remoteCtxSRTP.rekey(remoteContext, remoteKey)
+			}
+		}
+		s.srtpRemoteTag = remoteTag
 	}
 	return nil
 }
@@ -753,21 +811,21 @@ func (s *MediaSession) Finalize() error {
 
 func (s *MediaSession) updateRemoteCodecs(codecs []Codec, answerer bool) int {
 	if len(s.Codecs) == 0 {
-		s.Codecs = codecs
+		s.filterCodecs = codecs
 		return len(codecs)
 	}
 
 	DefaultLogger().Debug("Remote Codecs Update", "local", s.Codecs, "remote", codecs)
 
-	// Prefer local codec order on every answer (initial + re-INVITE). sessionID!=0 on
-	// forked sessions made the old answerer-only check skip this, so phone hold/unhold
-	// could reorder filterCodecs (e.g. G722 before PCMU) and corrupt the PCM bridge.
+	// Some systems may like to answer with local order of preference
+	// VoIP_Server patch: also for answers to our offers, or a phone answering a hold
+	// re-INVITE could move another codec to the front in the middle of a call.
 	if SDPCodecPreferLocalOrder > 0 {
 		filter := make([]Codec, 0, len(codecs))
-		for _, rc := range s.Codecs {
-			for _, c := range codecs {
-				if c == rc {
-					filter = append(filter, c)
+		for _, c := range s.Codecs {
+			for _, rc := range codecs {
+				if c.Matches(rc) {
+					filter = append(filter, c.negotiatePayloadType(rc, answerer))
 					break
 				}
 			}
@@ -779,14 +837,44 @@ func (s *MediaSession) updateRemoteCodecs(codecs []Codec, answerer bool) int {
 	filter := codecs[:0] // reuse buffer
 	for _, rc := range codecs {
 		for _, c := range s.Codecs {
-			if c == rc {
-				filter = append(filter, c)
+			if c.Matches(rc) {
+				filter = append(filter, c.negotiatePayloadType(rc, answerer))
 				break
 			}
 		}
 	}
 	s.filterCodecs = filter
 	return len(s.filterCodecs)
+}
+
+// SetNegotiatedMode overrides the direction used for ReadRTP/WriteRTP after an offer/answer.
+// VoIP_Server patch: phone hold answers recvonly, but the server must still send
+// dial tone to the holder without a racing re-INVITE.
+func (s *MediaSession) SetNegotiatedMode(mode string) {
+	if s == nil || mode == "" {
+		return
+	}
+	s.mode = mode
+}
+
+// RestorePrimaryCodec moves the given codec to the front of the negotiated codecs,
+// so that a bridge resumes on the codec it had before hold.
+// VoIP_Server patch.
+func (s *MediaSession) RestorePrimaryCodec(c Codec) {
+	if s == nil || c.Name == "" {
+		return
+	}
+	common := s.filterCodecs
+	if len(common) == 0 {
+		common = s.Codecs
+	}
+	same := func(x Codec) bool { return x.PayloadType == c.PayloadType && x.Matches(c) }
+	i := slices.IndexFunc(common, same)
+	if i <= 0 {
+		return
+	}
+	filter := append([]Codec{common[i]}, slices.Delete(slices.Clone(common), i, i+1)...)
+	s.filterCodecs = filter
 }
 
 // CommonCodecs returns common codecs if negotiation is finished, that is Local and Remote SDP are exchanged
@@ -805,9 +893,14 @@ func (s *MediaSession) createListeners(laddr *net.UDPAddr) error {
 
 	if laddr.Port == 0 && RTPPortStart > 0 && RTPPortEnd > RTPPortStart {
 		// Get next available port
-		port := RTPPortStart + int(rtpPortOffset.Load())
+		// Scan the whole range, wrapping around from the current offset
+		// span is even so RTP ports stay even across wraps (RTCP = RTP+1)
+		span := (RTPPortEnd - RTPPortStart + 1) &^ 1
+		start := int(rtpPortOffset.Load()) % span
+		var port int
 		var err error
-		for ; port < RTPPortEnd; port += 2 {
+		for i := 0; i < span; i += 2 {
+			port = RTPPortStart + (start+i)%span
 			laddr.Port = port
 			err = s.listenRTPandRTCP(laddr)
 			if err == nil {
@@ -818,7 +911,7 @@ func (s *MediaSession) createListeners(laddr *net.UDPAddr) error {
 			return fmt.Errorf("no available ports in range %d:%d: %w", RTPPortStart, RTPPortEnd, err)
 		}
 		// Add some offset so that we use more from range
-		offset := (port + 2 - RTPPortStart) % (RTPPortEnd - RTPPortStart)
+		offset := (port + 2 - RTPPortStart) % span
 		rtpPortOffset.Store(int32(offset)) // Reset to zero with module
 		return nil
 	}
@@ -835,6 +928,39 @@ func (s *MediaSession) createListeners(laddr *net.UDPAddr) error {
 	}
 
 	return err
+}
+
+// ListenPair opens an even RTP port and the RTCP port after it, from the
+// configured range if there is one, for media that diago does not carry itself.
+// VoIP_Server patch.
+func ListenPair(ip net.IP) (rtpConn, rtcpConn *net.UDPConn, err error) {
+	s := &MediaSession{}
+	if err := s.createListeners(&net.UDPAddr{IP: ip}); err != nil {
+		return nil, nil, err
+	}
+	rtpConn, rtpOK := s.rtpConn.(*net.UDPConn)
+	rtcpConn, rtcpOK := s.rtcpConn.(*net.UDPConn)
+	if !rtpOK || !rtcpOK {
+		_ = s.Close()
+		return nil, nil, errors.New("rtp listener is not UDP")
+	}
+	if s.Laddr.Port%2 == 0 {
+		return rtpConn, rtcpConn, nil
+	}
+	_ = s.Close()
+	for range 50 { // the system chose: RTP must be even
+		if rtpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: ip}); err != nil {
+			return nil, nil, err
+		}
+		port := rtpConn.LocalAddr().(*net.UDPAddr).Port
+		if port%2 == 0 {
+			if rtcpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port + 1}); err == nil {
+				return rtpConn, rtcpConn, nil
+			}
+		}
+		_ = rtpConn.Close()
+	}
+	return nil, nil, errors.New("no free RTP port pair")
 }
 
 func (s *MediaSession) listenRTPandRTCP(laddr *net.UDPAddr) error {
@@ -881,8 +1007,7 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 		n = len(decrypted)
 
 		// NOTE this is optimiation to avoid double unmarshaling RTP header
-		headerN := pkt.Header.MarshalSize()
-		if err := rtpUnmarshalPayload(headerN, buf, pkt); err != nil {
+		if err := rtpUnmarshalPayload(buf, pkt); err != nil {
 			return n, fmt.Errorf("rtp unmarshal failed: %w", err)
 		}
 	} else {
@@ -900,6 +1025,12 @@ func (m *MediaSession) ReadRTP(buf []byte, pkt *rtp.Packet) (int, error) {
 		func() {
 			// Make sure it is valid pkt
 			if pkt.Version != 2 {
+				return
+			}
+			// VoIP_Server patch: only the call's own media may move it. A stray RTCP
+			// packet (also version 2) or RTP of an older call on a reused port was
+			// taken as the phone's address, and the call lost its audio for good.
+			if _, ok := m.localCodecByPayloadType(pkt.PayloadType); !ok && len(m.Codecs) > 0 {
 				return
 			}
 
@@ -975,8 +1106,7 @@ func (m *MediaSession) ReadRTCP(buf []byte, pkts []rtcp.Packet) (n int, err erro
 
 	if m.remoteCtxSRTP != nil {
 		data, err = m.remoteCtxSRTP.DecryptRTCP(data, data, nil)
-		if err != nil && false {
-			// For some unknown cases Decryption could fail
+		if err != nil {
 			return 0, errors.Join(errRTCPFailedToUnmarshal, err)
 		}
 	}
@@ -1036,8 +1166,6 @@ func (m *MediaSession) WriteRTP(p *rtp.Packet) error {
 		return nil
 	}
 
-	logRTPWrite(m, p)
-
 	writeBuf := m.getWriteBuf()
 
 	n, err := p.MarshalTo(writeBuf)
@@ -1062,6 +1190,8 @@ func (m *MediaSession) WriteRTP(p *rtp.Packet) error {
 	if n != len(data) {
 		return io.ErrShortWrite
 	}
+
+	logRTPWrite(m, p)
 	return nil
 }
 
@@ -1195,14 +1325,9 @@ type sdesInline struct {
 	tag    int
 }
 
-type sdpFingerprints struct {
-	fingerprint string
-	alg         string
-}
-
 type dtlsSetup struct {
 	setup        string
-	fingerprints []sdpFingerprints
+	fingerprints []DTLSFingerprint
 }
 
 func generateSDPForAudio(sessionID uint64, sessionVersion uint64, rtpProfile string, originIP net.IP, connectionIP net.IP, rtpPort int, mode string, codecs []Codec, sdes sdesInline, dtlsSet *dtlsSetup) []byte {
@@ -1211,23 +1336,20 @@ func generateSDPForAudio(sessionID uint64, sessionVersion uint64, rtpProfile str
 	fmts := make([]string, len(codecs))
 	formatsMap := []string{}
 	for i, f := range codecs {
-		// TODO should we just go generic
-		switch f.PayloadType {
-		case CodecAudioUlaw.PayloadType:
-			formatsMap = append(formatsMap, "a=rtpmap:0 PCMU/8000")
-		case CodecAudioAlaw.PayloadType:
-			formatsMap = append(formatsMap, "a=rtpmap:8 PCMA/8000")
-		case CodecAudioOpus.PayloadType:
-			formatsMap = append(formatsMap, "a=rtpmap:96 opus/48000/2")
+		rtpmap := fmt.Sprintf("a=rtpmap:%d %s/%d", f.PayloadType, f.Name, f.SampleRate)
+		if f.NumChannels > 1 {
+			rtpmap += fmt.Sprintf("/%d", f.NumChannels)
+		}
+		formatsMap = append(formatsMap, rtpmap)
+		switch {
+		case f.FMTP != "":
+			formatsMap = append(formatsMap, fmt.Sprintf("a=fmtp:%d %s", f.PayloadType, f.FMTP))
+		case strings.EqualFold(f.Name, CodecAudioOpus.Name):
 			// Providing 0 when FEC cannot be used on the receiving side is RECOMMENDED.
 			// https://datatracker.ietf.org/doc/html/rfc7587
-			formatsMap = append(formatsMap, "a=fmtp:96 useinbandfec=0")
-		case CodecTelephoneEvent8000.PayloadType:
-			formatsMap = append(formatsMap, "a=rtpmap:101 telephone-event/8000")
-			formatsMap = append(formatsMap, "a=fmtp:101 0-16")
-		default:
-			s := fmt.Sprintf("a=rtpmap:%d %s/%d/%d", f.PayloadType, f.Name, f.SampleRate, f.NumChannels)
-			formatsMap = append(formatsMap, s)
+			formatsMap = append(formatsMap, fmt.Sprintf("a=fmtp:%d useinbandfec=0", f.PayloadType))
+		case strings.EqualFold(f.Name, CodecTelephoneEvent8000.Name):
+			formatsMap = append(formatsMap, fmt.Sprintf("a=fmtp:%d 0-16", f.PayloadType))
 		}
 		fmts[i] = strconv.Itoa(int(f.PayloadType))
 	}
@@ -1261,10 +1383,10 @@ func generateSDPForAudio(sessionID uint64, sessionVersion uint64, rtpProfile str
 		s = append(s, "a=setup:"+dtlsSetup)
 		s = append(s, "a=connection:new") // Cane be new or existing. Marks it needs new transport
 		for _, d := range fingerprints {
-			if d.fingerprint == "" {
+			if d.Value == "" {
 				continue
 			}
-			s = append(s, fmt.Sprintf("a=fingerprint:%s %s", d.alg, d.fingerprint))
+			s = append(s, fmt.Sprintf("a=fingerprint:%s %s", d.Algorithm, d.Value))
 		}
 	}
 
@@ -1350,8 +1472,8 @@ func negotiateMediaDirection(remoteMode, localPref string) string {
 		if localPref == "inactive" {
 			return "inactive"
 		}
-		// Remote resumed bidirectional media (e.g. phone unhold). Prefer sendrecv even
-		// when our forked session still carries sendonly from an earlier server Hold().
+		// VoIP_Server patch: the remote resumed two-way media (phone unhold). Answer
+		// sendrecv even if our forked session still has sendonly from an earlier Hold.
 		return sdp.ModeSendrecv
 	default:
 		return localPref

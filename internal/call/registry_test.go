@@ -1,10 +1,6 @@
 package call
 
-import (
-	"testing"
-
-	"github.com/emiago/diago"
-)
+import "testing"
 
 func TestRegistryRegisterFind(t *testing.T) {
 	r := NewRegistry()
@@ -44,18 +40,40 @@ func TestRegistrySetTransferReady(t *testing.T) {
 	}
 }
 
-func TestStealHeldLeg(t *testing.T) {
-	out := &diago.DialogClientSession{}
-	ac := &ActiveCall{CallerExt: "101", CalleeExt: "102", In: testServerDialog("d1"), Out: out}
-
-	heldIn, heldOut := ac.StealHeldLeg("101")
-	if heldIn != nil || heldOut != out || ac.Out != nil || !ac.Parked {
-		t.Fatalf("caller park: in=%v out=%v ac.Out=%v parked=%v", heldIn, heldOut, ac.Out, ac.Parked)
+func TestRegistryFindForFeaturePrefersHeldCall(t *testing.T) {
+	r := NewRegistry()
+	held := &ActiveCall{CallerExt: "101", CalleeExt: "102", In: testServerDialog("d1"), HoldActive: true, HolderExt: "101"}
+	consult := &ActiveCall{CallerExt: "101", CalleeExt: "103", In: testServerDialog("d2")}
+	r.Register(held)
+	r.Register(consult)
+	if r.FindForFeature("101") != held {
+		t.Fatal("star code must apply to the call the phone has put on hold")
 	}
+	if r.FindByExtension("101") != consult {
+		t.Fatal("latest call expected")
+	}
+	r.Remove(held)
+	if r.FindForFeature("101") != consult {
+		t.Fatal("without a held call the current one is meant")
+	}
+}
 
-	ac2 := &ActiveCall{CallerExt: "101", CalleeExt: "102", In: testServerDialog("d2"), Out: out}
-	heldIn, heldOut = ac2.StealHeldLeg("102")
-	if heldIn == nil || heldOut != nil || ac2.In != nil {
-		t.Fatalf("callee park: in=%v out=%v ac.In=%v", heldIn, heldOut, ac2.In)
+func TestHandoffExclusive(t *testing.T) {
+	ac := &ActiveCall{CallerExt: "101", CalleeExt: "102"}
+	h, ok := ac.TakeOver()
+	if !ok {
+		t.Fatal("first take-over refused")
+	}
+	if _, ok := ac.TakeOver(); ok {
+		t.Fatal("two owners at once")
+	}
+	h.Return()
+	h, ok = ac.TakeOver()
+	if !ok {
+		t.Fatal("returned call cannot be taken over again")
+	}
+	h.Finish()
+	if _, ok := ac.TakeOver(); ok {
+		t.Fatal("finished call taken over")
 	}
 }

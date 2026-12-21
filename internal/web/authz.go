@@ -14,10 +14,10 @@ const (
 
 func NormalizeRole(role string) string {
 	switch strings.ToLower(strings.TrimSpace(role)) {
-	case RoleUser:
-		return RoleUser
-	default:
+	case RoleAdmin, "": // databases of old versions have users without a role
 		return RoleAdmin
+	default:
+		return RoleUser
 	}
 }
 

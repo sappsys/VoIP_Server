@@ -5,7 +5,7 @@ import (
 )
 
 func (s *Server) presenceState(ext string) presence.State {
-	if e, ok := s.exts[ext]; ok {
+	if e, ok := s.extensions()[ext]; ok {
 		if !e.Enabled {
 			return presence.State{Basic: presence.BasicClosed, DisplayName: e.DisplayName}
 		}

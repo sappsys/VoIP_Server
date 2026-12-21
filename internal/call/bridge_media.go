@@ -16,7 +16,7 @@ func waitForInboundRTP(ctx context.Context, sess diago.DialogSession, timeout ti
 	if sess == nil {
 		return false
 	}
-	m := sess.Media()
+	m := legMedia(sess)
 	if m == nil {
 		return false
 	}
@@ -50,7 +50,7 @@ func clearSessionMediaHooks(d diago.DialogSession) {
 	if d == nil {
 		return
 	}
-	m := d.Media()
+	m := legMedia(d)
 	if m == nil {
 		return
 	}
@@ -62,7 +62,7 @@ func stopSessionMediaRTP(d diago.DialogSession) {
 	if d == nil {
 		return
 	}
-	m := d.Media()
+	m := legMedia(d)
 	if m == nil || m.MediaSession() == nil {
 		return
 	}
@@ -73,7 +73,7 @@ func startSessionMediaRTP(d diago.DialogSession) {
 	if d == nil {
 		return
 	}
-	m := d.Media()
+	m := legMedia(d)
 	if m == nil || m.MediaSession() == nil {
 		return
 	}
@@ -82,18 +82,8 @@ func startSessionMediaRTP(d diago.DialogSession) {
 }
 
 func resetDialogLegRTP(d diago.DialogSession) {
-	if d == nil {
-		return
-	}
-	switch s := d.(type) {
-	case *diago.DialogServerSession:
-		if s.RTPPacketWriter != nil {
-			s.RTPPacketWriter.ResetTimestamp()
-		}
-	case *diago.DialogClientSession:
-		if s.RTPPacketWriter != nil {
-			s.RTPPacketWriter.ResetTimestamp()
-		}
+	if m := legMedia(d); m != nil && m.RTPPacketWriter != nil {
+		m.RTPPacketWriter.ResetTimestamp()
 	}
 }
 
@@ -102,17 +92,12 @@ func PrepareConferenceLeg(sess diago.DialogSession) {
 	if sess == nil {
 		return
 	}
+	clearSessionMediaHooks(sess)
 	switch s := sess.(type) {
 	case *diago.DialogServerSession:
-		s.SetAudioReader(nil)
-		s.SetAudioWriter(nil)
 		EnsureSessionDTMFCodec(s)
 	case *diago.DialogClientSession:
-		s.SetAudioReader(nil)
-		s.SetAudioWriter(nil)
 		EnsureClientDTMFCodec(s)
-	default:
-		clearSessionMediaHooks(sess)
 	}
 	startSessionMediaRTP(sess)
 	resetDialogLegRTP(sess)

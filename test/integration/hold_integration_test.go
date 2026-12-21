@@ -36,8 +36,8 @@ func bridgedCallExists(pbx *testPBX, a, b string) bool {
 
 func establishCall(t *testing.T, pbx *testPBX, ctx context.Context) (caller *handset, callee *handset, out *diago.DialogClientSession, calleeLeg *diago.DialogServerSession, audioCancel context.CancelFunc) {
 	t.Helper()
-	caller = newHandset(t, pbx.Port, "111", "andy")
-	callee = newHandset(t, pbx.Port, "110", "andy")
+	caller = newHandset(t, pbx.Port, "111", "testpass")
+	callee = newHandset(t, pbx.Port, "110", "testpass")
 	caller.register()
 	callee.register()
 
@@ -73,8 +73,8 @@ func establishCall(t *testing.T, pbx *testPBX, ctx context.Context) (caller *han
 }
 
 type holdMediaSignal struct {
-	mu               sync.Mutex
-	moh, dialTone    bool
+	mu            sync.Mutex
+	moh, dialTone bool
 }
 
 func (s *holdMediaSignal) reset() {
@@ -128,7 +128,7 @@ func assertHoldEntered(t *testing.T, pbx *testPBX, sig *holdMediaSignal) {
 
 // REQ-HOLD-1/2: caller (111) holds — holder hears dial tone, callee hears MOH.
 func TestREQ_HOLD_CallerHoldDialToneAndMOH(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -158,7 +158,7 @@ func TestREQ_HOLD_CallerHoldDialToneAndMOH(t *testing.T) {
 
 // REQ-HOLD-1/2: callee (110) holds — holder hears dial tone, caller hears MOH.
 func TestREQ_HOLD_CalleeHoldDialToneAndMOH(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -182,7 +182,7 @@ func TestREQ_HOLD_CalleeHoldDialToneAndMOH(t *testing.T) {
 
 // REQ-HOLD-3: repeated hold/unhold cycles must restore two-way audio.
 func TestREQ_HOLD_UnholdRestoresAudio(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -237,7 +237,7 @@ func TestREQ_HOLD_UnholdRestoresAudio(t *testing.T) {
 
 // REQ-HOLD-4: hold must stay active after dial-tone sendonly re-INVITE (no false unhold).
 func TestREQ_HOLD_StableAfterDialToneReinvite(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -274,7 +274,7 @@ func TestREQ_HOLD_StableAfterDialToneReinvite(t *testing.T) {
 
 // REQ-HOLD-2/4: MOH must keep flowing for several seconds after hold entry (catches spurious leave()).
 func TestREQ_HOLD_SustainedMOHDuringHold(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -326,7 +326,7 @@ func TestREQ_HOLD_SustainedMOHDuringHold(t *testing.T) {
 func TestREQ_HOLD_G722CallerHoldMOHAndUnhold(t *testing.T) {
 	g722 := media.Codec{PayloadType: 9, SampleRate: 8000, Name: "G722"}
 	pbx := startPBX(t, pbxOptions{
-		Extensions: map[string]string{"110": "andy", "111": "andy"},
+		Extensions: map[string]string{"110": "testpass", "111": "testpass"},
 		Codecs:     []string{"G722", "PCMU", "PCMA"},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -335,8 +335,8 @@ func TestREQ_HOLD_G722CallerHoldMOHAndUnhold(t *testing.T) {
 	var sig holdMediaSignal
 	sig.install(t)
 
-	caller := newHandset(t, pbx.Port, "111", "andy", g722, media.CodecAudioUlaw)
-	callee := newHandset(t, pbx.Port, "110", "andy", g722, media.CodecAudioUlaw)
+	caller := newHandset(t, pbx.Port, "111", "testpass", g722, media.CodecAudioUlaw)
+	callee := newHandset(t, pbx.Port, "110", "testpass", g722, media.CodecAudioUlaw)
 	caller.register()
 	callee.register()
 
@@ -400,7 +400,7 @@ func TestREQ_HOLD_G722CallerHoldMOHAndUnhold(t *testing.T) {
 
 // REQ-HOLD-3/5: unhold must restore bidirectional RTP, not just flags.
 func TestREQ_HOLD_UnholdRestoresRTP(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -491,7 +491,7 @@ func assertNoBridgeRelayDuringHold(t *testing.T, ctx context.Context, pbx *testP
 
 // REQ-HOLD-4/5: sendrecv SDP churn during hold entry must not abort hold or restart the bridge.
 func TestREQ_HOLD_SendrecvChurnDuringHoldEnter(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -531,7 +531,7 @@ func TestREQ_HOLD_SendrecvChurnDuringHoldEnter(t *testing.T) {
 
 // REQ-HOLD-5: sendrecv while held (dial-tone leg up) must release — real phone hold toggle.
 func TestREQ_HOLD_SendrecvWhileHeldReleasesCall(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -567,7 +567,7 @@ func TestREQ_HOLD_SendrecvWhileHeldReleasesCall(t *testing.T) {
 
 // REQ-HOLD-3/4: churn during enter then intentional unhold must restore bidirectional bridge relay.
 func TestREQ_HOLD_ChurnDuringEnterThenUnholdRestoresRelay(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -610,7 +610,7 @@ func TestREQ_HOLD_ChurnDuringEnterThenUnholdRestoresRelay(t *testing.T) {
 func TestREQ_HOLD_G722SendrecvChurnDuringHoldEnter(t *testing.T) {
 	g722 := media.Codec{PayloadType: 9, SampleRate: 8000, Name: "G722"}
 	pbx := startPBX(t, pbxOptions{
-		Extensions: map[string]string{"110": "andy", "111": "andy"},
+		Extensions: map[string]string{"110": "testpass", "111": "testpass"},
 		Codecs:     []string{"G722", "PCMU", "PCMA"},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -619,8 +619,8 @@ func TestREQ_HOLD_G722SendrecvChurnDuringHoldEnter(t *testing.T) {
 	var sig holdMediaSignal
 	sig.install(t)
 
-	caller := newHandset(t, pbx.Port, "111", "andy", g722, media.CodecAudioUlaw)
-	callee := newHandset(t, pbx.Port, "110", "andy", g722, media.CodecAudioUlaw)
+	caller := newHandset(t, pbx.Port, "111", "testpass", g722, media.CodecAudioUlaw)
+	callee := newHandset(t, pbx.Port, "110", "testpass", g722, media.CodecAudioUlaw)
 	caller.register()
 	callee.register()
 
@@ -687,7 +687,7 @@ func TestREQ_HOLD_G722SendrecvChurnDuringHoldEnter(t *testing.T) {
 
 // REQ-HOLD-5: each sendrecv while held releases (phone hold toggle); re-hold cycle works.
 func TestREQ_HOLD_HoldReleaseHoldCycle(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 

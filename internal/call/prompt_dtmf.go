@@ -3,8 +3,6 @@ package call
 import (
 	"context"
 	"log/slog"
-	"os"
-	"sync"
 	"time"
 
 	"github.com/emiago/diago"
@@ -27,35 +25,23 @@ func PlayPromptWhileReadDigits(ctx context.Context, in *diago.DialogServerSessio
 		return "", false
 	}
 
-	var pb *diago.AudioPlaybackControl
-	var stopOnce sync.Once
-	stopPrompt := func() {
-		stopOnce.Do(func() {
-			if pb != nil {
-				pb.Stop()
-			}
-		})
-	}
-
+	promptCtx, stopPrompt := context.WithCancel(ctx)
+	defer stopPrompt()
 	if promptPath != "" {
-		if _, err := os.Stat(promptPath); err == nil {
-			if in.MediaSession() != nil {
-				if p, err := in.PlaybackControlCreate(); err == nil {
-					pb = &p
-					promptCtx, promptCancel := context.WithCancel(ctx)
-					defer promptCancel()
-					go func() {
-						defer promptCancel()
-						playPromptFile(promptCtx, dialogContext(in), pb, promptPath, log)
-					}()
-				} else if log != nil {
-					log.Warn("prompt playback control unavailable", "error", err)
-				}
-			} else if log != nil {
-				log.Debug("prompt skipped, media not negotiated", "path", promptPath)
+		samples, err := loadAudio8k(promptPath)
+		switch {
+		case err != nil:
+			if log != nil {
+				log.Warn("prompt unavailable", "path", promptPath, "error", err)
 			}
-		} else if log != nil {
-			log.Warn("prompt file missing", "path", promptPath, "error", err)
+		case in.MediaSession() != nil:
+			done := make(chan struct{})
+			defer func() { stopPrompt(); <-done }()
+			go func() {
+				defer close(done)
+				defer recoverHoldPlayback("prompt", log)
+				playPCM(promptCtx, dialogContext(in), in, clipSource(withLeadIn(samples)), log, nil)
+			}()
 		}
 	}
 
@@ -73,43 +59,3 @@ func PlayPromptWhileReadDigits(ctx context.Context, in *diago.DialogServerSessio
 
 // readDTMFDigitsForPrompt is the DTMF collector used during prompts; tests may replace it.
 var readDTMFDigitsForPrompt = ReadDTMFDigits
-
-func playPromptFile(ctx context.Context, callDone context.Context, pb *diago.AudioPlaybackControl, path string, log *slog.Logger) {
-	codec := pb.Codec()
-	reader, mime, err := openAudioPlaybackReader(path, codec)
-	if err != nil {
-		if log != nil {
-			log.Warn("prompt open failed", "path", path, "error", err)
-		}
-		return
-	}
-	var closeFn func()
-	if f, ok := reader.(*os.File); ok {
-		closeFn = func() { _ = f.Close() }
-	} else {
-		closeFn = func() {}
-	}
-	defer closeFn()
-
-	playDone := make(chan struct{})
-	go func() {
-		defer close(playDone)
-		_, _ = pb.Play(reader, mime)
-	}()
-
-	if callDone == nil {
-		select {
-		case <-ctx.Done():
-			pb.Stop()
-		case <-playDone:
-		}
-		return
-	}
-	select {
-	case <-ctx.Done():
-		pb.Stop()
-	case <-callDone.Done():
-		pb.Stop()
-	case <-playDone:
-	}
-}

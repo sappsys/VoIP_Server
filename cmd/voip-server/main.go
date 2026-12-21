@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	"github.com/sappsys/VoIP_Server/internal/config"
 	"github.com/sappsys/VoIP_Server/internal/pbx"
@@ -64,19 +66,15 @@ func main() {
 		log.Error("open store", "error", err)
 		os.Exit(1)
 	}
-	defer st.Close()
 
 	for _, u := range cfg.Users {
-		hash, err := store.HashPassword(u.Password)
-		if err != nil {
-			log.Error("hash web user", "user", u.Username, "error", err)
-			continue
-		}
 		role := u.Role
 		if role == "" {
 			role = "admin"
 		}
-		_ = st.UpsertWebUser(u.Username, hash, role)
+		if err := st.SyncConfigUser(u.Username, u.Password, role); err != nil {
+			log.Error("web user from config", "user", u.Username, "error", err)
+		}
 	}
 
 	exts, err := config.LoadExtensions(extDir, cfg.Limits.MaxCallsPerExtension)
@@ -90,19 +88,20 @@ func main() {
 		log.Error("pbx init", "error", err)
 		os.Exit(1)
 	}
-	defer pbxSrv.Close()
 
 	webSrv := web.New(cfg, *cfgPath, extDir, phonebookDir, st, pbxSrv, log)
-	httpSrv := &http.Server{Addr: cfg.Web.Listen, Handler: webSrv.Handler()}
+	httpSrv := &http.Server{Addr: cfg.Web.Listen, Handler: webSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
+	// SIP has to outlive the signal: calls are ended with BYE before it stops.
+	sipCtx, stopSIP := context.WithCancel(context.Background())
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	failed := make(chan error, 2)
 
 	go func() {
 		log.Info("web listening", "addr", cfg.Web.Listen)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Error("web server", "error", err)
-			cancel()
+			failed <- fmt.Errorf("web server: %w", err)
 		}
 	}()
 
@@ -114,13 +113,27 @@ func main() {
 		if cfg.NAT.STUNEnabled {
 			log.Info("stun enabled", "addr", cfg.STUNBindHost(), "port", cfg.NAT.STUNPort)
 		}
-		if err := pbxSrv.Run(ctx); err != nil && ctx.Err() == nil {
-			log.Error("sip server", "error", err)
-			cancel()
+		if err := pbxSrv.Run(sipCtx); sipCtx.Err() == nil {
+			failed <- fmt.Errorf("sip server stopped: %w", err)
 		}
 	}()
 
-	<-ctx.Done()
-	_ = httpSrv.Shutdown(context.Background())
+	exit := 0
+	select {
+	case sig := <-sigs:
+		log.Info("stopping", "signal", sig.String())
+	case err := <-failed:
+		log.Error("fatal", "error", err)
+		exit = 1 // lets systemd restart the service
+	}
+	signal.Stop(sigs) // a second signal ends the process at once
+	pbxSrv.HangupAll()
+	stopSIP()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = httpSrv.Shutdown(shutdownCtx)
+	cancel()
+	_ = pbxSrv.Close()
+	_ = st.Close()
 	log.Info("shutdown complete")
+	os.Exit(exit)
 }

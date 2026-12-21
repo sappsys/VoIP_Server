@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/emiago/diago"
+	diagomedia "github.com/emiago/diago/media"
 )
 
 var errDTMFComplete = errors.New("dtmf entry complete")
@@ -36,10 +37,13 @@ func ReadDTMFDigits(ctx context.Context, in *diago.DialogServerSession, timeout 
 	}
 	sdpBodies := sdpBodiesForDTMF(in)
 	if log != nil {
-		log.Debug("dtmf reader starting", "pt", dtmfCodec.PayloadType, "audio_pt", audioCodec.PayloadType, "audio", audioCodec.Name, "inband", inbandSupportedCodec(audioCodec) || audioCodec.Name == "G722")
+		log.Debug("dtmf reader starting", "pt", dtmfCodec.PayloadType, "audio_pt", audioCodec.PayloadType, "audio", audioCodec.Name, "inband", inbandSupportedCodec(audioCodec) || strings.EqualFold(audioCodec.Name, "G722"))
 	}
 
-	packetReader := in.RTPPacketReader
+	var packetReader *diagomedia.RTPPacketReader
+	if m := legMedia(in); m != nil {
+		packetReader = m.RTPPacketReader
+	}
 	if packetReader == nil {
 		if log != nil {
 			log.Warn("dtmf rtp reader unavailable")

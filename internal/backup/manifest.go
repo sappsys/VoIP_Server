@@ -24,9 +24,9 @@ type Manifest struct {
 }
 
 type FileEntry struct {
-	Path string `json:"path"`
+	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
-	Size int64  `json:"size"`
+	Size   int64  `json:"size"`
 }
 
 func newManifest(layout Layout, opts ExportOptions) *Manifest {

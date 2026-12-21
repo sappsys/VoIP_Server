@@ -17,15 +17,15 @@ import (
 func TestREQ_BRIDGE_MixedCodecCall(t *testing.T) {
 	// PBX offers a broad codec set so each leg can settle on its single codec.
 	pbx := startPBX(t, pbxOptions{
-		Extensions: map[string]string{"110": "andy", "111": "andy"},
+		Extensions: map[string]string{"110": "testpass", "111": "testpass"},
 		Codecs:     []string{"PCMU", "PCMA", "G722"},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	// Caller only speaks PCMA; callee only speaks PCMU -> forces transcoding.
-	caller := newHandset(t, pbx.Port, "111", "andy", media.CodecAudioAlaw)
-	callee := newHandset(t, pbx.Port, "110", "andy", media.CodecAudioUlaw)
+	caller := newHandset(t, pbx.Port, "111", "testpass", media.CodecAudioAlaw)
+	callee := newHandset(t, pbx.Port, "110", "testpass", media.CodecAudioUlaw)
 	caller.register()
 	callee.register()
 
@@ -65,14 +65,14 @@ func TestREQ_BRIDGE_MixedCodecCall(t *testing.T) {
 // bridges via passthrough and stays up.
 func TestREQ_BRIDGE_SameCodecPassthrough(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions: map[string]string{"110": "andy", "111": "andy"},
+		Extensions: map[string]string{"110": "testpass", "111": "testpass"},
 		Codecs:     []string{"PCMU", "PCMA", "G722"},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy", media.CodecAudioUlaw)
-	callee := newHandset(t, pbx.Port, "110", "andy", media.CodecAudioUlaw)
+	caller := newHandset(t, pbx.Port, "111", "testpass", media.CodecAudioUlaw)
+	callee := newHandset(t, pbx.Port, "110", "testpass", media.CodecAudioUlaw)
 	caller.register()
 	callee.register()
 

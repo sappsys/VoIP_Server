@@ -48,10 +48,10 @@ func TestVoiceCodecsUnknown(t *testing.T) {
 
 func TestNormalizeCodecID(t *testing.T) {
 	cases := map[string]string{
-		"g729a":        CodecG729,
-		"G.711A":       CodecPCMA,
+		"g729a":         CodecG729,
+		"G.711A":        CodecPCMA,
 		"G723(5.3kbps)": CodecG72353,
-		"G726(32kbps)": CodecG72632,
+		"G726(32kbps)":  CodecG72632,
 	}
 	for in, want := range cases {
 		if got := normalizeCodecID(in); got != want {
@@ -79,7 +79,11 @@ func TestG726PayloadTypes(t *testing.T) {
 
 func TestVoiceCodecsMatchesDiagoConstants(t *testing.T) {
 	codecs, _ := VoiceCodecs([]string{"PCMU", "PCMA"})
-	if codecs[0] != diagomedia.CodecAudioUlaw || codecs[1] != diagomedia.CodecAudioAlaw {
+	if !codecs[0].Matches(diagomedia.CodecAudioUlaw) || !codecs[1].Matches(diagomedia.CodecAudioAlaw) {
 		t.Fatalf("G711 mismatch: %+v", codecs)
+	}
+	// diago names them in lower case; the SDP phones get keeps the usual spelling.
+	if codecs[0].Name != "PCMU" || codecs[1].Name != "PCMA" {
+		t.Fatalf("G711 names: %q %q", codecs[0].Name, codecs[1].Name)
 	}
 }

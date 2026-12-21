@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -37,11 +38,12 @@ type RTPCReaderRaw interface {
 
 // RTPPacketReader reads RTP packet and extracts payload and header
 type RTPPacketReader struct {
-	mu     sync.RWMutex
-	readMu sync.Mutex // serializes Read; separate from mu so UpdateReader can unblock I/O
+	mu  sync.RWMutex
 	log *slog.Logger
 
 	reader RTPReader
+	// swapped is set by UpdateReader, whose read deadline then stays until a read clears it
+	swapped atomic.Bool
 
 	// PacketHeader is stored after calling Read
 	// Safe to read only in same goroutine as Read
@@ -91,9 +93,6 @@ func NewRTPPacketReader(reader RTPReader, codec Codec) *RTPPacketReader {
 //
 // NOTE: Consider that if you are passsing smaller buffer than RTP header+payload, io.ErrShortBuffer is returned
 func (r *RTPPacketReader) Read(b []byte) (int, error) {
-	r.readMu.Lock()
-	defer r.readMu.Unlock()
-
 	if r.unread > 0 {
 		n := r.readPayload(b, r.unreadPayload[:r.unread])
 		return n, nil
@@ -117,29 +116,9 @@ func (r *RTPPacketReader) Read(b []byte) (int, error) {
 
 	pkt := &r.packet
 
-	r.mu.RLock()
-	reader := r.reader
-	r.mu.RUnlock()
-
 	// NOTE: Packet Payload can or will reference this buffer as payload. To return only payload copy is required
 	// DO NOT EXPOSE Payload from this point
-	rtpN, err := reader.ReadRTP(buf, pkt)
-	if err != nil {
-		// In case we error while new reader update happen, then retry again
-		// This can be deadline, timeout, or connection closed
-		r.mu.RLock()
-		newReader := r.reader
-		r.mu.RUnlock()
-		if newReader != reader {
-			// Make sure read is enabled if this is rtp connection
-			// Reason is we SetDeadline on Update but media session may not change connection
-			// TODO we may need to expose this
-			if ms, ok := newReader.(*MediaSession); ok {
-				ms.rtpConn.SetReadDeadline(time.Time{})
-			}
-			rtpN, err = newReader.ReadRTP(buf, pkt)
-		}
-	}
+	rtpN, err := r.readRTP(buf, pkt)
 	if err != nil {
 		// For now underhood IO should only have net closed
 		// Here we are returning EOF to be io package compatilble
@@ -160,7 +139,9 @@ func (r *RTPPacketReader) Read(b []byte) (int, error) {
 
 	// Keeping this for double check
 	if rtpN-pkt.Header.MarshalSize()-int(pkt.PaddingSize) != payloadSize {
-		panic("payload calc do not match")
+		// VoIP_Server patch: the packet comes from the network, so drop it instead of panicking.
+		r.log.Debug("Dropping RTP packet with inconsistent length", "rtpN", rtpN, "payload", payloadSize)
+		return 0, nil
 	}
 	// payloadSize := len(pkt.Payload)
 	// In case of DTMF we can receive different payload types
@@ -223,6 +204,56 @@ func (r *RTPPacketReader) Reader() RTPReader {
 	return r.reader
 }
 
+// readRTP reads from the current reader. A read that fails after a swap, during it or after it,
+// however many swaps came in between, clears the swap's deadline and reads the current reader again.
+func (r *RTPPacketReader) readRTP(buf []byte, pkt *rtp.Packet) (int, error) {
+	resume := false
+	for {
+		// Under the lock, so a newer swap's deadline is never the one cleared
+		r.mu.RLock()
+		reader := r.reader
+		if resume {
+			resumeRead(reader)
+		}
+		r.mu.RUnlock()
+
+		n, err := reader.ReadRTP(buf, pkt)
+		if err == nil {
+			return n, err
+		}
+		// VoIP_Server patch: StopRTP stopped this read. Its deadline may be the one
+		// that ended it, so it must not be cleared as the swap's.
+		if readerStopped(reader) {
+			r.swapped.Store(false)
+			return n, err
+		}
+		if !r.swapped.Swap(false) {
+			return n, err
+		}
+		resume = true
+	}
+}
+
+func readerStopped(reader RTPReader) bool {
+	switch r := reader.(type) {
+	case *MediaSession:
+		return connReadStopped(r.rtpConn)
+	case *RTPSession:
+		return connReadStopped(r.Sess.rtpConn)
+	}
+	return false
+}
+
+// resumeRead clears the read deadline UpdateReader set, as a session may keep its connection across a swap
+func resumeRead(reader RTPReader) {
+	switch r := reader.(type) {
+	case *MediaSession:
+		r.rtpConn.SetReadDeadline(time.Time{})
+	case *RTPSession:
+		r.Sess.rtpConn.SetReadDeadline(time.Time{})
+	}
+}
+
 func (r *RTPPacketReader) UpdateRTPSession(rtpSess *RTPSession) {
 	r.UpdateReader(rtpSess)
 
@@ -237,9 +268,17 @@ func (r *RTPPacketReader) UpdateRTPSession(rtpSess *RTPSession) {
 func (r *RTPPacketReader) UpdateReader(reader RTPReader) {
 	// codec := CodecFromSession(rtpSess.Sess)
 	r.mu.Lock()
+	// Before the deadline, so the read it interrupts sees the swap
+	r.swapped.Store(true)
 	// Make sure that current reading is stopped
 	if m, ok := r.reader.(*MediaSession); ok {
 		m.rtpConn.SetReadDeadline(time.Now())
+	}
+	if s, ok := r.reader.(*RTPSession); ok {
+		s.Sess.rtpConn.SetReadDeadline(time.Now())
+	}
+	if s, ok := r.reader.(*RTPSessionWebrtc); ok {
+		_ = s.Sess.StopRTP(1, -time.Nanosecond)
 	}
 	r.reader = reader
 	// TODO we need to make sure that current Audio Reading is really stopped before updating

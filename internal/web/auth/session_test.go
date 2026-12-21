@@ -4,10 +4,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestSessionSetAndRead(t *testing.T) {
-	s := NewSessions("test-secret-key")
+	s := NewSessions("test-secret-key", time.Hour)
 	rr := httptest.NewRecorder()
 	s.Set(rr, "admin")
 
@@ -21,7 +22,7 @@ func TestSessionSetAndRead(t *testing.T) {
 }
 
 func TestSessionClear(t *testing.T) {
-	s := NewSessions("test-secret-key")
+	s := NewSessions("test-secret-key", time.Hour)
 	setRR := httptest.NewRecorder()
 	s.Set(setRR, "admin")
 
@@ -38,7 +39,7 @@ func TestSessionClear(t *testing.T) {
 }
 
 func TestSessionTamperRejected(t *testing.T) {
-	s := NewSessions("test-secret-key")
+	s := NewSessions("test-secret-key", time.Hour)
 	rr := httptest.NewRecorder()
 	s.Set(rr, "admin")
 
@@ -53,8 +54,8 @@ func TestSessionTamperRejected(t *testing.T) {
 }
 
 func TestSessionWrongSecret(t *testing.T) {
-	s1 := NewSessions("secret-a")
-	s2 := NewSessions("secret-b")
+	s1 := NewSessions("secret-a", time.Hour)
+	s2 := NewSessions("secret-b", time.Hour)
 	rr := httptest.NewRecorder()
 	s1.Set(rr, "admin")
 
@@ -64,5 +65,25 @@ func TestSessionWrongSecret(t *testing.T) {
 	}
 	if user := s2.Username(req); user != "" {
 		t.Fatal("wrong secret should not validate cookie")
+	}
+}
+
+func TestSessionNameWithColonAndExpiry(t *testing.T) {
+	s := NewSessions("test-secret-key", time.Hour)
+	req := func(s *Sessions) *http.Request {
+		rr := httptest.NewRecorder()
+		s.Set(rr, "ops:night")
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, c := range rr.Result().Cookies() {
+			r.AddCookie(c)
+		}
+		return r
+	}
+	if user := s.Username(req(s)); user != "ops:night" {
+		t.Errorf("username %q", user)
+	}
+	old := &Sessions{secret: s.secret, ttl: -time.Minute}
+	if user := s.Username(req(old)); user != "" {
+		t.Error("expired session accepted")
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/sappsys/VoIP_Server/internal/backup"
-	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
 func (s *Server) cfgDir() string {
@@ -28,7 +27,7 @@ func (s *Server) cfgDir() string {
 }
 
 func (s *Server) backupLayout() backup.Layout {
-	return backup.LayoutFrom(s.cfgDir(), s.cfgPath, s.cfg)
+	return backup.LayoutFrom(s.cfgDir(), s.cfgPath, s.config())
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
@@ -131,16 +130,5 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cfg, err := config.LoadConfig(s.cfgPath)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	s.cfg = cfg
-	if s.pbx != nil {
-		s.pbx.ReloadConfig(cfg)
-		exts, _ := config.LoadExtensions(s.extDir, s.cfg.Limits.MaxCallsPerExtension)
-		s.pbx.ReloadExtensions(exts)
-	}
-	redirectTo(w, r, "/backup?restored=1")
+	s.saved(w, r, s.reload(), "/backup?restored=1")
 }

@@ -44,7 +44,7 @@ func TestBuildRegisterOKIncludesContact(t *testing.T) {
 
 func TestNATRegisterAndOptionsRefresh(t *testing.T) {
 	exts := map[string]*config.Extension{
-		"111": {Extension: "111", Password: "andy", Enabled: true},
+		"111": {Extension: "111", Password: "testpass", Enabled: true},
 	}
 	r := New("lab.local", config.ServerConfig{}, exts, nil)
 

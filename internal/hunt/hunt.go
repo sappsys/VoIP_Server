@@ -1,9 +1,10 @@
+// Package hunt rings the members of a group until one answers.
 package hunt
 
 import (
 	"context"
+	"errors"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/emiago/diago"
@@ -12,176 +13,93 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/registrar"
 )
 
-type Dialer interface {
-	Invite(ctx context.Context, recipient sip.Uri, opts diago.InviteOptions) (*diago.DialogClientSession, error)
-}
+// ErrNoAnswer means no member took the call.
+var ErrNoAnswer = errors.New("no hunt group member answered")
+
+const defaultRingTimeout = 20 * time.Second
 
 type Handler struct {
-	Reg         *registrar.Registrar
-	Log         *slog.Logger
-	Bridge      *call.BridgePair
-	DialTimeout int // seconds; 0 = 15
+	Reg *registrar.Registrar
+	Log *slog.Logger
 }
 
-func NewHandler(reg *registrar.Registrar, log *slog.Logger, bridge *call.BridgePair, dialTimeout int) *Handler {
-	return &Handler{Reg: reg, Log: log, Bridge: bridge, DialTimeout: dialTimeout}
+func NewHandler(reg *registrar.Registrar, log *slog.Logger) *Handler {
+	return &Handler{Reg: reg, Log: log}
 }
 
-func (h *Handler) ringTimeout(opts call.ConnectOpts) time.Duration {
-	return call.RingTimeout(opts.RingTimeoutSeconds)
+// Group is what to ring and how.
+type Group struct {
+	Members  []string
+	Strategy string // "sequential", anything else rings all members at once
+	// RingTimeout applies to the whole group if it rings at once, and to each
+	// member if it rings in turn.
+	RingTimeout time.Duration
 }
 
-func (h *Handler) Run(ctx context.Context, dg Dialer, in *diago.DialogServerSession, members []string, strategy string, ringTimeout int, headers []sip.Header, opts call.ConnectOpts, mohPath string) error {
-	if len(members) == 0 {
-		call.PlayBusyThenHangup(ctx, in, h.Bridge.TonesProfile(), h.Log)
-		return nil
+type result struct {
+	leg *diago.DialogClientSession
+	ext string
+	err error
+}
+
+// Dial rings the group and returns the answered leg and the member it belongs to.
+// It returns early if every member refuses; legs of other members are cancelled.
+func (h *Handler) Dial(ctx context.Context, dg call.Dialer, g Group, opts call.ConnectOpts, onResponse func(*sip.Response) error) (*diago.DialogClientSession, string, error) {
+	if g.RingTimeout <= 0 {
+		g.RingTimeout = defaultRingTimeout
 	}
-	_ = ringTimeout
-	in.Trying()
-	_ = in.Ringing()
-	ringStop := call.StartRingback(ctx, in, h.Bridge.TonesProfile(), h.Log)
-	stopRing := func() {
-		if ringStop != nil {
-			ringStop()
-			ringStop = nil
+	if g.Strategy == "sequential" {
+		for _, ext := range g.Members {
+			r := h.ring(ctx, dg, ext, g.RingTimeout, opts, onResponse)
+			if r.err == nil {
+				return r.leg, r.ext, nil
+			}
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
 		}
+		return nil, "", ErrNoAnswer
 	}
 
-	if strategy == "sequential" {
-		err := h.sequential(ctx, dg, in, members, headers, opts, mohPath, stopRing)
-		stopRing()
-		return err
+	ringCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan result, len(g.Members))
+	for _, ext := range g.Members {
+		go func() { results <- h.ring(ringCtx, dg, ext, g.RingTimeout, opts, onResponse) }()
 	}
-	err := h.simultaneous(ctx, dg, in, members, headers, opts, mohPath, stopRing)
-	stopRing()
-	return err
-}
-
-func (h *Handler) memberDialTimeout() time.Duration {
-	sec := h.DialTimeout
-	if sec <= 0 {
-		sec = 15
-	}
-	return time.Duration(sec) * time.Second
-}
-
-func (h *Handler) relayRinging(in *diago.DialogServerSession) func(*sip.Response) error {
-	return func(res *sip.Response) error {
-		if res.StatusCode == sip.StatusRinging || res.StatusCode == sip.StatusSessionInProgress {
-			return in.Ringing()
-		}
-		return nil
-	}
-}
-
-func (h *Handler) sequential(ctx context.Context, dg Dialer, in *diago.DialogServerSession, members []string, headers []sip.Header, opts call.ConnectOpts, mohPath string, stopRing func()) error {
-	deadline := time.Now().Add(h.ringTimeout(opts))
-	for _, ext := range members {
-		if time.Now().After(deadline) {
-			break
-		}
-		perAttempt := h.memberDialTimeout()
-		if remaining := time.Until(deadline); remaining < perAttempt {
-			perAttempt = remaining
-		}
-		dCtx, cancel := context.WithTimeout(ctx, perAttempt)
-		hc := &call.HoldWatcher{Bridge: h.Bridge, Ctx: ctx, MOHDir: mohPath, In: in, Log: h.Log}
-		out, err := call.InviteExtension(dCtx, dg, h.Reg, ext, diago.InviteOptions{
-			Originator: in,
-			Headers:    headers,
-			OnResponse: h.relayRinging(in),
-		}, hc.OutboundMediaUpdate())
-		cancel()
-		if err != nil {
+	for pending := len(g.Members); pending > 0; pending-- {
+		r := <-results
+		if r.err != nil {
 			continue
 		}
-		hc.BindOut(out)
-		stopRing()
-		if h.Bridge != nil {
-			opts.CalleeExt = ext
-			if err := h.Bridge.Join(ctx, in, out, opts, mohPath, hc.Controller()); err != nil {
-				out.Close()
-				return err
-			}
-			return nil
-		}
-		if err := h.joinFallback(ctx, in, out); err != nil {
-			out.Close()
-			return err
-		}
-		return nil
-	}
-	call.PlayBusyThenHangup(ctx, in, h.Bridge.TonesProfile(), h.Log)
-	return nil
-}
-
-func (h *Handler) simultaneous(ctx context.Context, dg Dialer, in *diago.DialogServerSession, members []string, headers []sip.Header, opts call.ConnectOpts, mohPath string, stopRing func()) error {
-	type answeredLeg struct {
-		out *diago.DialogClientSession
-		hc  *call.HoldWatcher
-	}
-	answered := make(chan answeredLeg, 1)
-	var wg sync.WaitGroup
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	for _, ext := range members {
-		wg.Add(1)
-		go func(member string) {
-			defer wg.Done()
-			dCtx, c := context.WithTimeout(ctx, h.memberDialTimeout())
-			defer c()
-			hc := &call.HoldWatcher{Bridge: h.Bridge, Ctx: ctx, MOHDir: mohPath, In: in, Log: h.Log}
-			out, err := call.InviteExtension(dCtx, dg, h.Reg, member, diago.InviteOptions{
-				Originator: in,
-				Headers:    headers,
-				OnResponse: h.relayRinging(in),
-			}, hc.OutboundMediaUpdate())
-			if err != nil {
-				return
-			}
-			hc.BindOut(out)
-			select {
-			case answered <- answeredLeg{out: out, hc: hc}:
-			default:
-				out.Hangup(ctx)
-				out.Close()
-			}
-		}(ext)
-	}
-
-	select {
-	case leg := <-answered:
 		cancel()
-		stopRing()
-		if h.Bridge != nil {
-			opts.CalleeExt = leg.out.ToUser()
-			if err := h.Bridge.Join(ctx, in, leg.out, opts, mohPath, leg.hc.Controller()); err != nil {
-				leg.out.Close()
-				return err
+		// Two members may pick up at the same moment; only the first gets the call.
+		go func(n int) {
+			for ; n > 0; n-- {
+				if late := <-results; late.err == nil {
+					call.EndLeg(late.leg, h.Log)
+					_ = late.leg.Close()
+				}
 			}
-			return nil
-		}
-		if err := h.joinFallback(ctx, in, leg.out); err != nil {
-			leg.out.Close()
-			return err
-		}
-		return nil
-	case <-time.After(h.ringTimeout(opts)):
-		call.PlayBusyThenHangup(ctx, in, h.Bridge.TonesProfile(), h.Log)
-		return nil
+		}(pending - 1)
+		return r.leg, r.ext, nil
 	}
+	if ctx.Err() != nil {
+		return nil, "", ctx.Err()
+	}
+	return nil, "", ErrNoAnswer
 }
 
-func (h *Handler) joinFallback(ctx context.Context, in *diago.DialogServerSession, out *diago.DialogClientSession) error {
-	if err := call.AnswerSession(in); err != nil {
-		return err
+func (h *Handler) ring(ctx context.Context, dg call.Dialer, ext string, timeout time.Duration, opts call.ConnectOpts, onResponse func(*sip.Response) error) result {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	opts.CalleeExt = ext
+	leg, err := call.InviteExtension(ctx, dg, h.Reg, ext, opts, diago.InviteOptions{
+		Headers:    opts.Headers,
+		OnResponse: onResponse,
+	}, nil)
+	if err != nil && h.Log != nil {
+		h.Log.Debug("hunt member not connected", "member", ext, "error", err)
 	}
-	stop, err := call.BridgeLegsPCM(h.Log, in, out)
-	if err != nil {
-		return err
-	}
-	call.WaitDialogPairWithBridge(ctx, in, out, stop)
-	out.Close()
-	return nil
+	return result{leg, ext, err}
 }

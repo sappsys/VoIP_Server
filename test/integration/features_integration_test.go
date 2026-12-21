@@ -14,12 +14,12 @@ import (
 
 // REQ-PBX-3: *78 enables DND; inbound calls ring at the caller but never reach the DND extension.
 func TestREQ_PBX_DNDBlocksInboundDial(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	callee := newHandset(t, pbx.Port, "110", "andy")
-	caller := newHandset(t, pbx.Port, "111", "andy")
+	callee := newHandset(t, pbx.Port, "110", "testpass")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
 	callee.register()
 	caller.register()
 

@@ -19,8 +19,11 @@ type Sessions struct {
 	ttl    time.Duration
 }
 
-func NewSessions(secret string) *Sessions {
-	return &Sessions{secret: []byte(secret), ttl: 24 * time.Hour}
+func NewSessions(secret string, ttl time.Duration) *Sessions {
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	return &Sessions{secret: []byte(secret), ttl: ttl}
 }
 
 func (s *Sessions) Set(w http.ResponseWriter, username string) {
@@ -44,19 +47,24 @@ func (s *Sessions) Username(r *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	parts := strings.SplitN(string(raw), ":", 3)
-	if len(parts) != 3 {
+	// From the end: the name may contain a colon.
+	i := strings.LastIndexByte(string(raw), ':')
+	if i < 0 {
 		return ""
 	}
-	payload := parts[0] + ":" + parts[1]
-	if !hmac.Equal([]byte(parts[2]), []byte(s.mac(payload))) {
+	payload, sig := string(raw[:i]), string(raw[i+1:])
+	if !hmac.Equal([]byte(sig), []byte(s.mac(payload))) {
 		return ""
 	}
-	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	i = strings.LastIndexByte(payload, ':')
+	if i < 0 {
+		return ""
+	}
+	exp, err := strconv.ParseInt(payload[i+1:], 10, 64)
 	if err != nil || time.Now().Unix() > exp {
 		return ""
 	}
-	return parts[0]
+	return payload[:i]
 }
 
 func (s *Sessions) mac(payload string) string {

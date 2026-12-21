@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -23,15 +24,36 @@ import (
 
 // pbxOptions configures the integration PBX for a specific requirement scenario.
 type pbxOptions struct {
-	Extensions  map[string]string // ext -> password
-	MOHDir      string            // absolute; when empty a temp MOH dir with a tone wav is created
-	Region      string            // tones region (uk/eu/usa); default uk
-	BusySeconds int               // busy tone duration; default 5
-	Conferences []confSpec        // conference rooms to create
-	SoundsDir   string            // absolute sounds dir for PIN prompts (optional)
-	Codecs      []string          // media codec order (optional)
-	MaxCalls       int // global call limit (0 = default 10)
-	ExtMaxSimCalls int // per-extension max simultaneous calls (0 = default 5)
+	Extensions     map[string]string // ext -> password
+	MOHDir         string            // absolute; when empty a temp MOH dir with a tone wav is created
+	Region         string            // tones region (uk/eu/usa); default uk
+	BusySeconds    int               // busy tone duration; default 5
+	Conferences    []confSpec        // conference rooms to create
+	SoundsDir      string            // absolute sounds dir for PIN prompts (optional)
+	Codecs         []string          // media codec order (optional)
+	MaxCalls       int               // global call limit (0 = default 10)
+	ExtMaxSimCalls int               // per-extension max simultaneous calls (0 = default 5)
+
+	Hunts     []huntSpec
+	Paging    []pagingSpec
+	RingSecs  int                                   // limits.ring_timeout_seconds (0 = default)
+	DialSecs  int                                   // limits.dial_timeout_seconds (0 = default)
+	Configure func(*config.Config)                  // last-minute config changes
+	Setup     func(st *store.Store, dir string)     // seed the database
+	ExtSetup  func(ext string, e *config.Extension) // per-extension settings
+	LogTo     io.Writer                             // also write the PBX log here (text format)
+}
+
+type huntSpec struct {
+	Number, Strategy string
+	RingSecs         int
+	Members          []string
+}
+
+type pagingSpec struct {
+	Code, Mode, Addr string
+	Port             int
+	Members          []string
 }
 
 type confSpec struct {
@@ -41,9 +63,10 @@ type confSpec struct {
 }
 
 type testPBX struct {
-	Srv  *pbx.Server
-	Port int
-	Dir  string
+	Srv   *pbx.Server
+	Store *store.Store
+	Port  int
+	Dir   string
 }
 
 // startPBX starts a PBX server with the given options and returns it plus a cleanup.
@@ -61,13 +84,16 @@ func startPBX(t *testing.T, opts pbxOptions) *testPBX {
 	t.Cleanup(func() { _ = st.Close() })
 
 	if len(opts.Extensions) == 0 {
-		opts.Extensions = map[string]string{"110": "andy", "111": "andy"}
+		opts.Extensions = map[string]string{"110": "testpass", "111": "testpass"}
 	}
 	exts := map[string]*config.Extension{}
 	for ext, pw := range opts.Extensions {
 		e := &config.Extension{Extension: ext, DisplayName: "Ext " + ext, Password: pw, Enabled: true}
 		if opts.ExtMaxSimCalls > 0 {
 			e.MaxSimultaneousCalls = opts.ExtMaxSimCalls
+		}
+		if opts.ExtSetup != nil {
+			opts.ExtSetup(ext, e)
 		}
 		if err := config.SaveExtension(extDir, e); err != nil {
 			t.Fatal(err)
@@ -114,10 +140,11 @@ func startPBX(t *testing.T, opts pbxOptions) *testPBX {
 		},
 		Tones:  config.TonesConfig{Region: region, BusySeconds: busy},
 		Media:  config.MediaConfig{Codecs: opts.Codecs},
-		Limits: config.LimitsConfig{MaxCalls: maxCalls},
+		Limits: config.LimitsConfig{MaxCalls: maxCalls, RingTimeoutSeconds: opts.RingSecs, DialTimeoutSeconds: opts.DialSecs},
 	}
 	if opts.SoundsDir != "" {
 		cfg.Sounds.Dir = opts.SoundsDir
+		cfg.Sounds.Unavailable = "vm-nobodyavail.wav"
 	}
 
 	for _, c := range opts.Conferences {
@@ -130,7 +157,37 @@ func startPBX(t *testing.T, opts pbxOptions) *testPBX {
 		}
 	}
 
-	srv, err := pbx.New(cfg, dir, extDir, exts, st, testLogger())
+	for _, h := range opts.Hunts {
+		if err := st.CreateHuntGroup("Hunt "+h.Number, h.Number, h.Strategy, h.RingSecs); err != nil {
+			t.Fatal(err)
+		}
+		g, err := st.GetHuntGroupByNumber(h.Number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetHuntMembers(g.ID, h.Members); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range opts.Paging {
+		createPaging(t, st, p)
+	}
+	if opts.Setup != nil {
+		opts.Setup(st, dir)
+	}
+	if opts.Configure != nil {
+		opts.Configure(cfg)
+	}
+
+	logger := testLogger()
+	if opts.LogTo != nil {
+		w := opts.LogTo
+		if logger != nil {
+			w = io.MultiWriter(w, os.Stderr)
+		}
+		logger = slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	srv, err := pbx.New(cfg, dir, extDir, exts, st, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +208,7 @@ func startPBX(t *testing.T, opts pbxOptions) *testPBX {
 	})
 	time.Sleep(250 * time.Millisecond)
 
-	return &testPBX{Srv: srv, Port: port, Dir: dir}
+	return &testPBX{Srv: srv, Store: st, Port: port, Dir: dir}
 }
 
 // handset is a simulated SIP phone with separate client and server diago stacks.
@@ -172,11 +229,18 @@ type handset struct {
 
 func newHandset(t *testing.T, pbxPort int, ext, password string, codecs ...media.Codec) *handset {
 	t.Helper()
+	return newHandsetAt(t, "127.0.0.1", 0, pbxPort, ext, password, codecs...)
+}
+
+// newHandsetAt binds the handset to another loopback address, and its listening
+// side to sipPort (0 = any), to stand for a device elsewhere on the network.
+func newHandsetAt(t *testing.T, host string, sipPort, pbxPort int, ext, password string, codecs ...media.Codec) *handset {
+	t.Helper()
 	bgCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	clientDg, _ := newClientDiago(t, ext, codecs)
-	serverDg, sipSrv, sipCli := newServerDiago(t, ext)
+	clientDg, _ := newClientDiago(t, host, ext, codecs)
+	serverDg, sipSrv, sipCli := newServerDiago(t, host, sipPort, ext, codecs)
 
 	h := &handset{
 		t: t, clientDg: clientDg, serverDg: serverDg,
@@ -196,14 +260,18 @@ func newHandset(t *testing.T, pbxPort int, ext, password string, codecs ...media
 	return h
 }
 
-func newClientDiago(t *testing.T, ext string, codecs []media.Codec) (*diago.Diago, *sipgo.Client) {
+func newClientDiago(t *testing.T, host, ext string, codecs []media.Codec) (*diago.Diago, *sipgo.Client) {
 	t.Helper()
 	ua, err := sipgo.NewUA(sipgo.WithUserAgent(ext))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ua.Close() })
-	client, err := sipgo.NewClient(ua, sipgo.WithClientHostname("127.0.0.1"))
+	cliOpts := []sipgo.ClientOption{sipgo.WithClientHostname(host)}
+	if host != "127.0.0.1" { // send from there too
+		cliOpts = append(cliOpts, sipgo.WithClientConnectionAddr(host+":0"))
+	}
+	client, err := sipgo.NewClient(ua, cliOpts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +279,7 @@ func newClientDiago(t *testing.T, ext string, codecs []media.Codec) (*diago.Diag
 		diago.WithClient(client),
 		diago.WithTransport(diago.Transport{
 			Transport: "udp",
-			BindHost:  "127.0.0.1",
+			BindHost:  host,
 			BindPort:  0,
 		}),
 	}
@@ -221,7 +289,7 @@ func newClientDiago(t *testing.T, ext string, codecs []media.Codec) (*diago.Diag
 	return diago.NewDiago(ua, opts...), client
 }
 
-func newServerDiago(t *testing.T, ext string) (*diago.Diago, *sipgo.Server, *sipgo.Client) {
+func newServerDiago(t *testing.T, host string, port int, ext string, codecs []media.Codec) (*diago.Diago, *sipgo.Server, *sipgo.Client) {
 	t.Helper()
 	ua, err := sipgo.NewUA(sipgo.WithUserAgent(ext))
 	if err != nil {
@@ -232,20 +300,27 @@ func newServerDiago(t *testing.T, ext string) (*diago.Diago, *sipgo.Server, *sip
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := sipgo.NewClient(ua, sipgo.WithClientHostname("127.0.0.1"))
+	cliOpts := []sipgo.ClientOption{sipgo.WithClientHostname(host)}
+	if host != "127.0.0.1" {
+		cliOpts = append(cliOpts, sipgo.WithClientConnectionAddr(host+":0"))
+	}
+	client, err := sipgo.NewClient(ua, cliOpts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dg := diago.NewDiago(ua,
+	opts := []diago.DiagoOption{
 		diago.WithServer(srv),
 		diago.WithClient(client),
 		diago.WithTransport(diago.Transport{
 			Transport: "udp",
-			BindHost:  "127.0.0.1",
-			BindPort:  0,
+			BindHost:  host,
+			BindPort:  port,
 		}),
-	)
-	return dg, srv, client
+	}
+	if len(codecs) > 0 {
+		opts = append(opts, diago.WithMediaConfig(diago.MediaConfig{Codecs: codecs}))
+	}
+	return diago.NewDiago(ua, opts...), srv, client
 }
 
 func (h *handset) rejectInbound(in *diago.DialogServerSession) {
@@ -279,7 +354,7 @@ func (h *handset) serveAnswer(ctx context.Context, answered chan<- *diago.Dialog
 	h.setInbound(func(in *diago.DialogServerSession) {
 		_ = in.Trying()
 		_ = in.Ringing()
-		if err := in.Answer(); err != nil {
+		if _, err := in.Answer(diago.AnswerOptions{}); err != nil {
 			return
 		}
 		select {
@@ -299,7 +374,7 @@ func (h *handset) serveRingingAnswer(delay time.Duration, answered chan<- *diago
 		_ = in.Trying()
 		_ = in.Ringing()
 		time.Sleep(delay)
-		if err := in.Answer(); err != nil {
+		if _, err := in.Answer(diago.AnswerOptions{}); err != nil {
 			return
 		}
 		select {
@@ -312,16 +387,18 @@ func (h *handset) serveRingingAnswer(delay time.Duration, answered chan<- *diago
 
 // invite places a call to target via the client stack and returns the client leg.
 func (h *handset) invite(ctx context.Context, target string, onResp func(*sip.Response) error) (*diago.DialogClientSession, error) {
-	return h.clientDg.Invite(ctx, h.uri(target), diago.InviteOptions{OnResponse: onResp})
+	d, _, err := h.clientDg.Invite(ctx, h.uri(target), diago.InviteOptions{OnResponse: onResp})
+	return d, err
 }
 
 // inviteServer places a call via the server-stack client. Use for star codes (*77, etc.)
 // while a media call is active on the client stack — avoids blocking a second client Invite.
 func (h *handset) inviteServer(ctx context.Context, target string) (*diago.DialogClientSession, error) {
-	return h.serverDg.Invite(ctx, h.uri(target), diago.InviteOptions{
+	d, _, err := h.serverDg.Invite(ctx, h.uri(target), diago.InviteOptions{
 		Username: h.ext,
 		Password: h.pw,
 	})
+	return d, err
 }
 
 func registerExtension(t *testing.T, dg *diago.Diago, port int, ext, password string) {
@@ -344,7 +421,7 @@ func registerExtension(t *testing.T, dg *diago.Diago, port int, ext, password st
 // sendDTMF keys in digits as RFC 2833 telephone-events over the given leg.
 func sendDTMF(sess diago.DialogSession, digits string) error {
 	dw := diago.DTMFWriter{}
-	if _, err := sess.Media().AudioWriter(diago.WithAudioWriterDTMF(&dw)); err != nil {
+	if _, err := legMedia(sess).AudioWriter(diago.WithAudioWriterDTMF(&dw)); err != nil {
 		return err
 	}
 	for _, d := range digits {
@@ -366,7 +443,7 @@ func pumpAudio(ctx context.Context, sess diago.DialogSession) func() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		w, err := sess.Media().AudioWriter()
+		w, err := legMedia(sess).AudioWriter()
 		if err != nil {
 			return
 		}

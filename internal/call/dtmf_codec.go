@@ -1,9 +1,11 @@
 package call
 
 import (
+	"strings"
+
+	"github.com/emiago/diago"
 	diagomedia "github.com/emiago/diago/media"
 	"github.com/emiago/diago/media/sdp"
-	"github.com/emiago/diago"
 )
 
 // RFC 3551 dynamic payload types may carry telephone-event (RFC 4733).
@@ -26,7 +28,7 @@ func alignCodecsWithRemoteDTMF(local []diagomedia.Codec, remoteSDP []byte) []dia
 	out := make([]diagomedia.Codec, 0, len(local)+len(remotes))
 	seenPT := make(map[uint8]bool)
 	for _, c := range local {
-		if c.Name == "telephone-event" {
+		if strings.EqualFold(c.Name, "telephone-event") {
 			continue
 		}
 		if !seenPT[c.PayloadType] {
@@ -63,7 +65,7 @@ func telephoneEventsFromSDP(sdpBytes []byte) []diagomedia.Codec {
 	}
 	var out []diagomedia.Codec
 	for _, c := range codecs[:n] {
-		if c.Name == "telephone-event" {
+		if strings.EqualFold(c.Name, "telephone-event") {
 			out = append(out, c)
 		}
 	}
@@ -76,12 +78,12 @@ func BuildTelephoneEventPTSet(ms *diagomedia.MediaSession, inviteSDP []byte, pri
 	pts := make(map[uint8]bool)
 	addTE := func(codecs []diagomedia.Codec) {
 		for _, c := range codecs {
-			if c.Name == "telephone-event" {
+			if strings.EqualFold(c.Name, "telephone-event") {
 				pts[c.PayloadType] = true
 			}
 		}
 	}
-	if primary.Name == "telephone-event" {
+	if strings.EqualFold(primary.Name, "telephone-event") {
 		pts[primary.PayloadType] = true
 	}
 	if ms != nil {
@@ -104,7 +106,7 @@ func audioPayloadTypes(ms *diagomedia.MediaSession, primary diagomedia.Codec) ma
 	pts := make(map[uint8]bool)
 	add := func(codecs []diagomedia.Codec) {
 		for _, c := range codecs {
-			if c.Name != "telephone-event" {
+			if !strings.EqualFold(c.Name, "telephone-event") {
 				pts[c.PayloadType] = true
 			}
 		}
@@ -113,7 +115,7 @@ func audioPayloadTypes(ms *diagomedia.MediaSession, primary diagomedia.Codec) ma
 		add(ms.Codecs)
 		add(ms.CommonCodecs())
 	}
-	if primary.Name != "telephone-event" {
+	if !strings.EqualFold(primary.Name, "telephone-event") {
 		pts[primary.PayloadType] = true
 	}
 	return pts
@@ -170,7 +172,7 @@ func patchMediaSessionDTMFCodec(ms *diagomedia.MediaSession, inviteSDP []byte, f
 	kept := make([]diagomedia.Codec, 0, len(ms.Codecs)+len(remotes)+1)
 	seenPT := make(map[uint8]bool)
 	for _, c := range ms.Codecs {
-		if c.Name == "telephone-event" {
+		if strings.EqualFold(c.Name, "telephone-event") {
 			continue
 		}
 		if !seenPT[c.PayloadType] {
@@ -204,7 +206,7 @@ func dtmfPrimaryCodec(remotes []diagomedia.Codec, fallback diagomedia.Codec) dia
 
 func dtmfCodecFromList(codecs []diagomedia.Codec, fallback diagomedia.Codec) diagomedia.Codec {
 	for _, c := range codecs {
-		if c.Name == "telephone-event" {
+		if strings.EqualFold(c.Name, "telephone-event") {
 			return c
 		}
 	}

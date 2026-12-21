@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	filter := r.URL.Query().Get("filter")
-	s.renderWithHead(w, r, s.statusPageHTML(filter), htmxScript)
+	s.renderWithHead(w, r, s.statusPageHTML(filter), statusScript)
 }
 
 func (s *Server) handleStatusFragment(w http.ResponseWriter, r *http.Request) {
@@ -29,11 +30,8 @@ func (s *Server) statusPageHTML(filter string) string {
 	b.WriteString(pageHeader("Status",
 		fmt.Sprintf("Version <strong>%s</strong> · %d registered · %d active calls",
 			html.EscapeString(version.Version), report.RegisteredCount, report.ActiveCallCount)))
-	b.WriteString(`<div id="status-live" hx-get="/status/fragment"`)
-	if filter != "" {
-		b.WriteString(`?filter=` + html.EscapeString(filter))
-	}
-	b.WriteString(`" hx-trigger="every 5s" hx-swap="innerHTML">`)
+	src := "/status/fragment?filter=" + url.QueryEscape(filter)
+	b.WriteString(`<div id="status-live" data-src="` + html.EscapeString(src) + `">`)
 	b.WriteString(s.statusLiveHTML(report, s.filteredCallLog(filter), filter))
 	b.WriteString(`</div>`)
 	return b.String()

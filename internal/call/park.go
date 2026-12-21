@@ -1,19 +1,24 @@
 package call
 
 import (
-	"context"
+	"fmt"
 	"sort"
 	"sync"
-
-	"github.com/emiago/diago"
 )
 
-// ParkedCall is a call waiting on hold at a park slot (parker's extension number).
+// ParkedCall is a party waiting with hold music in a park slot (the number of the
+// extension that parked it).
 type ParkedCall struct {
-	Slot    string
-	HeldIn  *diago.DialogServerSession
-	HeldOut *diago.DialogClientSession
-	cancel  context.CancelFunc
+	Slot      string
+	Held      Leg
+	HeldExt   string
+	SessionID string
+
+	onEnd func() // runs once, when the parked party or the retrieved call is gone
+	once  sync.Once
+
+	mu  sync.Mutex
+	moh *MOHSession
 }
 
 // ParkLot stores parked calls keyed by slot (extension number).
@@ -26,28 +31,43 @@ func NewParkLot() *ParkLot {
 	return &ParkLot{slots: make(map[string]*ParkedCall)}
 }
 
-func (p *ParkLot) Park(slot string, heldIn *diago.DialogServerSession, heldOut *diago.DialogClientSession, holdFn func(context.Context)) *ParkedCall {
+// Park stores pc in its slot. An occupied slot is refused: replacing it would cut
+// off the caller who is already waiting there.
+func (p *ParkLot) Park(pc *ParkedCall) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if existing := p.slots[slot]; existing != nil {
-		existing.Release()
+	if p.slots[pc.Slot] != nil {
+		p.mu.Unlock()
+		return fmt.Errorf("park slot %s is in use", pc.Slot)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	pc := &ParkedCall{Slot: slot, HeldIn: heldIn, HeldOut: heldOut, cancel: cancel}
-	p.slots[slot] = pc
-	if holdFn != nil {
-		go holdFn(ctx)
+	p.slots[pc.Slot] = pc
+	p.mu.Unlock()
+
+	if pc.Held != nil {
+		go func() {
+			<-legDone(pc.Held)
+			if p.remove(pc) { // still waiting: nobody retrieved it
+				pc.Release()
+			}
+		}()
 	}
-	return pc
+	return nil
 }
 
+func (p *ParkLot) remove(pc *ParkedCall) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.slots[pc.Slot] != pc {
+		return false
+	}
+	delete(p.slots, pc.Slot)
+	return true
+}
+
+// Retrieve empties the slot and returns its call, or nil.
 func (p *ParkLot) Retrieve(slot string) *ParkedCall {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pc := p.slots[slot]
-	if pc == nil {
-		return nil
-	}
 	delete(p.slots, slot)
 	return pc
 }
@@ -70,15 +90,36 @@ func (p *ParkLot) Slots() []string {
 	return out
 }
 
+// ReleaseAll hangs up every parked party (shutdown).
+func (p *ParkLot) ReleaseAll() {
+	p.mu.Lock()
+	slots := p.slots
+	p.slots = make(map[string]*ParkedCall)
+	p.mu.Unlock()
+	for _, pc := range slots {
+		pc.Release()
+	}
+}
+
+// Release hangs up the parked party.
 func (pc *ParkedCall) Release() {
-	if pc.cancel != nil {
-		pc.cancel()
-	}
-	if pc.HeldIn != nil {
-		pc.HeldIn.Hangup(context.Background())
-	}
-	if pc.HeldOut != nil {
-		pc.HeldOut.Hangup(context.Background())
-		pc.HeldOut.Close()
-	}
+	pc.stopMOH()
+	endLeg(pc.Held, nil)
+	pc.finish()
+}
+
+func (pc *ParkedCall) finish() {
+	pc.once.Do(func() {
+		if pc.onEnd != nil {
+			pc.onEnd()
+		}
+	})
+}
+
+func (pc *ParkedCall) stopMOH() {
+	pc.mu.Lock()
+	m := pc.moh
+	pc.moh = nil
+	pc.mu.Unlock()
+	m.Stop()
 }

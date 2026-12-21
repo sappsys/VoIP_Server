@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,8 @@ type Diago struct {
 
 	cache            DialogCachePool
 	serverMiddleware func(next sipgo.RequestHandler) sipgo.RequestHandler
+
+	referHandler ReferRequestFunc // VoIP_Server patch: see WithReferHandler
 }
 
 // We can extend this WithClientOptions, WithServerOptions
@@ -105,7 +108,6 @@ func WithTransport(t Transport) DiagoOption {
 				t.ExternalHost = t.mediaBindIP.String()
 			}
 		}
-
 		if t.ExternalPort == 0 {
 			t.ExternalPort = t.BindPort
 		}
@@ -142,8 +144,8 @@ type MediaConfig struct {
 	// Currently supported Single. Check media.SRTP... constants
 	// Experimental
 	SecureRTPAlg uint16
-	// RTPNAT enables symmetric RTP (learn remote source from inbound packets).
-	// Set to media.RTPNATSymetric (1) for phones behind NAT.
+	// RTPNAT enables symmetric RTP (learn the remote from inbound packets) on every
+	// call. VoIP_Server patch: set media.RTPNATSymetric for phones behind NAT.
 	RTPNAT int
 	// Used internally
 	secureRTP  int // 0 - none, 1 - sdes
@@ -163,16 +165,14 @@ func (conf *MediaConfig) update(codecs []media.Codec, rtpNAT int) {
 	}
 	if rtpNAT != 0 {
 		conf.rtpNAT = rtpNAT
-	} else if conf.RTPNAT != 0 {
+	} else {
 		conf.rtpNAT = conf.RTPNAT
 	}
 }
 
 func WithMediaConfig(conf MediaConfig) DiagoOption {
 	return func(dg *Diago) {
-		if conf.RTPNAT != 0 {
-			conf.rtpNAT = conf.RTPNAT
-		}
+		conf.rtpNAT = conf.RTPNAT
 		dg.mediaConf = conf
 	}
 }
@@ -242,8 +242,23 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 
 	errHandler := func(f func(req *sip.Request, tx sip.ServerTransaction) error) sipgo.RequestHandler {
 		handler := func(req *sip.Request, tx sip.ServerTransaction) {
+			// VoIP_Server patch: sipgo runs every request in its own goroutine without
+			// recover, so one malformed request would otherwise end the process.
+			defer func() {
+				if r := recover(); r != nil {
+					dg.log.Error("Recovered from panic in request handler", "panic", r, "req.method", req.Method.String(), "stack", string(debug.Stack()))
+					_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Internal Server Error", nil))
+				}
+			}()
 			if err := f(req, tx); err != nil {
-				dg.log.Warn("Failed to handle request", "error", err, "req.method", req.Method.String(), "req.from", req.From().String(), "req.to", req.To().Value())
+				from, to := "", ""
+				if h := req.From(); h != nil {
+					from = h.String()
+				}
+				if h := req.To(); h != nil {
+					to = h.Value()
+				}
+				dg.log.Warn("Failed to handle request", "error", err, "req.method", req.Method.String(), "req.from", from, "req.to", to)
 				return
 			}
 			// Termination gracefull will be done by sipgo now
@@ -279,8 +294,9 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 
 		// Proceed as new call
 		dialogUA := sipgo.DialogUA{
-			Client:         dg.getClient(tran),
-			RewriteContact: tran.RewriteContact,
+			Client: dg.getClient(tran),
+			// VoIP_Server patch: a phone behind NAT can only be reached at the source.
+			RewriteContact: tran.RewriteContact || ContactBehindNAT(req.Contact(), req.Source()),
 		}
 		dg.contactHDRFromTransport(tran, &dialogUA.ContactHDR)
 
@@ -292,10 +308,11 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 		// TODO authentication
 		dWrap := &DialogServerSession{
 			DialogServerSession: dialog,
-			DialogMedia:         DialogMedia{},
 			// TODO we may actually just build media session with this conf here
 			mediaConf: MediaConfig{
 				Codecs:     dg.mediaConf.Codecs,
+				RTPNAT:     dg.mediaConf.RTPNAT,
+				rtpNAT:     dg.mediaConf.RTPNAT,
 				secureRTP:  tran.MediaSRTP,
 				bindIP:     tran.mediaBindIP,
 				externalIP: tran.MediaExternalIP,
@@ -369,22 +386,18 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 			return handleNoDialog(req, tx, err)
 		}
 
-		// Respond to BYE
-		// Terminate our media processing
-		// As user may stuck in playing or reading media, this unblocks that goroutine
 		if cd != nil {
-			defer closeAndLog(&cd.DialogMedia, "failed to close client media")
-
-			return cd.ReadBye(req, tx)
+			err := cd.ReadBye(req, tx)
+			return errors.Join(err, cd.Close())
 		}
-
-		defer closeAndLog(&sd.DialogMedia, "failed to close server media")
-		return sd.ReadBye(req, tx)
+		err = sd.ReadBye(req, tx)
+		return errors.Join(err, sd.Close())
 	}))
 
 	server.OnInfo(errHandler(func(req *sip.Request, tx sip.ServerTransaction) error {
 		// Handle DTMF out of band
-		if req.ContentType().Value() != "application/dtmf-relay" {
+		contentType := req.ContentType()
+		if contentType == nil || contentType.Value() != "application/dtmf-relay" {
 			return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptable, "Not Acceptable", nil))
 		}
 
@@ -431,6 +444,12 @@ func NewDiago(ua *sipgo.UserAgent, opts ...DiagoOption) *Diago {
 		sd, cd, err := dg.cache.MatchDialog(req)
 		if err != nil {
 			return handleNoDialog(req, tx, err)
+		}
+		if dg.referHandler != nil { // VoIP_Server patch
+			if cd != nil {
+				return dg.handleReferRequest(cd, req, tx)
+			}
+			return dg.handleReferRequest(sd, req, tx)
 		}
 		if cd != nil {
 			cd.handleRefer(dg, req, tx)
@@ -572,6 +591,11 @@ type InviteOptions struct {
 	Password string
 	// Custom headers to pass. DO NOT SET THIS to nil
 	Headers []sip.Header
+	// RTPNAT is media.MediaSession.RTPNAT. Check media.RTPNAT... options
+	RTPNAT int
+	// MediaSections handles streams besides the audio (see SetMediaSections).
+	// VoIP_Server patch.
+	MediaSections MediaSectionFunc
 }
 
 // Invite makes outgoing call leg and waits for answer.
@@ -581,66 +605,66 @@ type InviteOptions struct {
 //
 // For better control more details use above functions instead.
 // If you want to bridge call then use helper InviteBridge
-func (dg *Diago) Invite(ctx context.Context, recipient sip.Uri, opts InviteOptions) (d *DialogClientSession, err error) {
+func (dg *Diago) Invite(ctx context.Context, recipient sip.Uri, opts InviteOptions) (d *DialogClientSession, med *DialogMedia, err error) {
 	d, err = dg.NewDialog(recipient, NewDialogOptions{Transport: opts.Transport})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	d.SetMediaSections(opts.MediaSections)
 
-	if err := d.Invite(ctx, InviteClientOptions{
+	med, err = d.Invite(ctx, InviteClientOptions{
 		Originator: opts.Originator,
 		OnResponse: opts.OnResponse,
 		Headers:    opts.Headers,
 		Username:   opts.Username,
 		Password:   opts.Password,
-	}); err != nil {
+		RTPNAT:     opts.RTPNAT,
+	})
+	if err != nil {
 		closeErr := d.Close()
-		return nil, errors.Join(err, closeErr)
+		return nil, nil, errors.Join(err, closeErr)
 	}
 
 	if err := d.Ack(ctx); err != nil {
 		closeErr := d.Close()
-		return nil, errors.Join(err, closeErr)
+		return nil, nil, errors.Join(err, closeErr)
 	}
-	return d, nil
+	return d, med, nil
 }
 
 // InviteBridge makes outgoing call leg and does bridging.
 // Outgoing session will be added into bridge on answer
 // If bridge has Originator (first participant) it will be used for creating outgoing call leg as in B2BUA
 // When bridge is provided then this call will be bridged with any participant already present in bridge
-func (dg *Diago) InviteBridge(ctx context.Context, recipient sip.Uri, bridge *Bridge, opts InviteOptions) (d *DialogClientSession, err error) {
+func (dg *Diago) InviteBridge(ctx context.Context, recipient sip.Uri, bridge *Bridge, opts InviteOptions) (d *DialogClientSession, med *DialogMedia, err error) {
 	d, err = dg.NewDialog(recipient, NewDialogOptions{})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	// Keep things compatible
-	if opts.Originator == nil {
-		opts.Originator = bridge.Originator
-	}
-
-	if err := d.Invite(ctx, InviteClientOptions{
+	med, err = d.Invite(ctx, InviteClientOptions{
 		Originator: opts.Originator,
 		OnResponse: opts.OnResponse,
 		Headers:    opts.Headers,
 		Username:   opts.Username,
 		Password:   opts.Password,
-	}); err != nil {
-		return nil, errors.Join(err, d.Hangup(d.Context()), d.Close())
+		RTPNAT:     opts.RTPNAT,
+	})
+	if err != nil {
+		return nil, nil, errors.Join(err, d.Hangup(d.Context()), d.Close())
 	}
 
 	// Do bridging now
-	if err := bridge.AddDialogSession(d); err != nil {
+	if err := bridge.AddDialogMedia(med); err != nil {
 		d.Close()
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := d.Ack(ctx); err != nil {
 		d.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return d, nil
+	return d, med, nil
 }
 
 type NewDialogOptions struct {
@@ -695,6 +719,8 @@ func (dg *Diago) newSipDialog(recipient sip.Uri, tran *Transport, opts NewDialog
 
 	d.mediaConfig = MediaConfig{
 		Codecs:     dg.mediaConf.Codecs,
+		RTPNAT:     dg.mediaConf.RTPNAT, // VoIP_Server patch
+		rtpNAT:     dg.mediaConf.RTPNAT,
 		secureRTP:  tran.MediaSRTP,
 		bindIP:     tran.mediaBindIP,
 		externalIP: tran.MediaExternalIP,
@@ -713,8 +739,13 @@ func (dg *Diago) newSipDialog(recipient sip.Uri, tran *Transport, opts NewDialog
 		}
 	})
 
-	d.OnClose(func() error {
-		return dg.cache.client.DialogDelete(context.Background(), d.ID)
+	d.Dialog.OnState(func(s sip.DialogState) {
+		if s != sip.DialogStateEnded {
+			return
+		}
+		if err := dg.cache.client.DialogDelete(context.Background(), d.ID); err != nil {
+			dg.log.Error("Failed to delete client dialog", "error", err)
+		}
 	})
 	return d, nil
 }
@@ -735,8 +766,12 @@ func (dg *Diago) contactHDRFromTransport(tran *Transport, contact *sip.ContactHe
 		UriParams: sip.NewParams(),
 		Headers:   sip.NewParams(),
 	}
-	// Transport should be reflected in contact
-	contact.Address.UriParams.Add("transport", tran.Transport)
+	// Transport should be reflected in contact.
+	// Set this only if we are using same as bind host, as external network could be different
+	// Example TLS termination. External is TLS and this is TCP
+	if tran.ExternalHost == tran.BindHost {
+		contact.Address.UriParams.Add("transport", tran.Transport)
+	}
 }
 
 func (dg *Diago) getClient(tran *Transport) *sipgo.Client {
@@ -864,40 +899,33 @@ func (dg *Diago) RegisterTransaction(ctx context.Context, recipient sip.Uri, opt
 func (dg *Diago) createClient(tran Transport) (client *sipgo.Client) {
 	ua := dg.ua
 	// When transport is not binding to specific IP
-	hostIP := tran.bindIP
-	if hostIP != nil {
-		if hostIP.IsUnspecified() && tran.mediaBindIP != nil {
-			hostIP = tran.mediaBindIP
-		}
-	}
-
-	hostname := ""
-	if hostIP != nil && !hostIP.IsUnspecified() {
-		hostname = hostIP.String()
-	}
-
-	bindPort := 0
-	if tran.Transport == "udp" {
-		// Forcing port here makes more problem when listener is not started
-		// ex register and then serve
-		// We check that user started to listen port
-		// ports := ua.TransportLayer().ListenPorts("udp")
-		// if len(ports) > 0 {
-
-		// Checking ports with ListenPorts is racy with ListenAndServe
-		// In case UDP, we want to have this port reused.
-		bindPort = tran.BindPort
-		// }
-	}
 
 	opts := []sipgo.ClientOption{
 		sipgo.WithClientNAT(),
 		sipgo.WithClientLogger(dg.log),
 	}
 
-	// If resolved use specific connection and port
-	if hostname != "" {
-		opts = append(opts, sipgo.WithClientConnectionAddr(net.JoinHostPort(hostname, strconv.Itoa(bindPort))))
+	// UDP is good to be reused
+	// 1. Prefer resolved IP when sending out, as sending as unspecifed makes issue in receiving responses
+	// 2. Use bind port if IP is specified. ISSUE: if ip is unspecified and SIP starts listen on 0.0.0.0:5060, SIPGO will try to use 192.168.1.1:5060 and therefore fail
+	if tran.Transport == "udp" {
+		resolvedIP := tran.bindIP
+		bindPort := tran.BindPort
+		if resolvedIP != nil {
+			if resolvedIP.IsUnspecified() && tran.mediaBindIP != nil {
+				resolvedIP = tran.mediaBindIP
+				bindPort = 0
+			}
+		}
+
+		hostname := ""
+		if resolvedIP != nil && !resolvedIP.IsUnspecified() {
+			hostname = resolvedIP.String()
+		}
+
+		if hostname != "" {
+			opts = append(opts, sipgo.WithClientConnectionAddr(net.JoinHostPort(hostname, strconv.Itoa(bindPort))))
+		}
 	}
 
 	// Are we behind public IP

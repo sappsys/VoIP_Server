@@ -48,6 +48,8 @@ type DialogMedia struct {
 	// It MUST be always created on Media Session Init
 	// Only safe to use after dialog Answered (Completed state)
 	mediaSession *media.MediaSession
+	// Pending fork used while a locally initiated SDP offer waits for its answer.
+	pendingMediaSession *media.MediaSession
 
 	// rtp session is created for usage with RTPPacketReader and RTPPacketWriter
 	// it adds RTCP layer and RTP monitoring before passing packets to MediaSession
@@ -68,17 +70,24 @@ type DialogMedia struct {
 	audioReader io.Reader
 	audioWriter io.Writer
 
-	// remoteContactTarget is actual target changed caused by incomign or outgoing REINVITE
-	// We do not use sipgo as this needs mutex but also keeping original invite
-	remoteContactTarget *sip.ContactHeader
-
-	onReferNotify func(statusCode int)
-
 	onClose       func() error
 	onMediaUpdate func(*DialogMedia)
 
 	closed bool
+
+	sections *mediaSections // VoIP_Server patch: the dialog's, see SetMediaSections
 }
+
+// SetOnMediaUpdate replaces the re-INVITE callback of an established dialog.
+// VoIP_Server patch: a transferred leg moves to another call, whose hold handling
+// has to take over the callback that was given on Answer or Invite.
+func (d *DialogMedia) SetOnMediaUpdate(f func(*DialogMedia)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onMediaUpdate = f
+}
+
+var _ mediaHanshaker = (*DialogMedia)(nil)
 
 func (d *DialogMedia) Close() error {
 	// Any hook attached
@@ -103,7 +112,7 @@ func (d *DialogMedia) Close() error {
 	}
 
 	if rtpSess != nil {
-		e2 = rtpSess.Close()
+		e2 = rtpSess.MonitorClose()
 	}
 
 	if m != nil {
@@ -197,28 +206,32 @@ func (d *DialogMedia) MediaSession() *media.MediaSession {
 	return d.mediaSession
 }
 
-// sdpOfferDirection returns the media direction from an SDP offer body.
-func sdpOfferDirection(body []byte) string {
-	if len(body) == 0 {
-		return ""
+func (d *DialogMedia) setupRTPSession(sdp []byte, rtpSess *media.RTPSession) error {
+	sess := rtpSess.Sess
+
+	if err := sess.RemoteSDP(sdp, false); err != nil {
+		return err
 	}
-	sd := make(sdp.SessionDescription)
-	if err := sdp.Unmarshal(body, &sd); err != nil {
-		return ""
-	}
-	return sd.MediaDirection()
+
+	d.mu.Lock()
+	d.initRTPSessionUnsafe(sess, rtpSess)
+	// Close RTP session
+	// d.onCloseUnsafe(func() error {
+	// 	return rtpSess.Close()
+	// })
+	d.mu.Unlock()
+	return nil
 }
 
-func (d *DialogMedia) handleMediaUpdate(req *sip.Request, tx sip.ServerTransaction, contactHDR sip.Header) error {
+func (d *DialogMedia) handleMediaUpdate(remoteSDP []byte) ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.remoteContactTarget = req.Contact().Clone()
 
 	// When body is not present this can mean client is doing keep alive
 	// Still offer needs to be responded
-	if req.Body() != nil {
-		if err := d.sdpReInviteUnsafe(req.Body()); err != nil {
-			return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusRequestTerminated, "Request Terminated - "+err.Error(), nil))
+	if remoteSDP != nil {
+		if err := d.sdpReInviteUnsafe(remoteSDP); err != nil {
+			return nil, err
 		}
 
 		if d.onMediaUpdate != nil {
@@ -229,11 +242,7 @@ func (d *DialogMedia) handleMediaUpdate(req *sip.Request, tx sip.ServerTransacti
 	}
 
 	// Reply with updated SDP
-	sd := d.mediaSession.LocalSDP()
-	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", sd)
-	res.AppendHeader(contactHDR)
-	res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
-	return tx.Respond(res)
+	return d.sections.completeSDP(d.mediaSession.LocalSDP(true)), nil
 }
 
 // Must be protected with lock
@@ -242,7 +251,7 @@ func (d *DialogMedia) sdpReInviteUnsafe(sdp []byte) error {
 		return fmt.Errorf("no media session present")
 	}
 
-	if err := d.sdpUpdateUnsafe(sdp); err != nil {
+	if err := d.sdpUpdateUnsafe(sdp, false); err != nil {
 		return err
 	}
 	return nil
@@ -255,76 +264,124 @@ func (d *DialogMedia) checkEarlyMedia(remoteSDP []byte) error {
 	if d.rtpSession == nil {
 		return errNoRTPSession
 	}
-	return d.sdpUpdateUnsafe(remoteSDP)
+	if d.mediaSession == nil {
+		return fmt.Errorf("no media session present")
+	}
+	if err := d.mediaSession.RemoteSDP(remoteSDP, true); err != nil {
+		return fmt.Errorf("sdp update media remote SDP applying failed: %w", err)
+	}
+	return nil
 }
 
-func (d *DialogMedia) sdpUpdateUnsafe(sdp []byte) error {
+func (d *DialogMedia) sdpUpdateUnsafe(sdp []byte, offered bool) error {
 	msess := d.mediaSession.Fork()
-	if err := msess.RemoteSDP(sdp); err != nil {
+	if err := msess.RemoteSDP(sdp, offered); err != nil {
 		return fmt.Errorf("sdp update media remote SDP applying failed: %w", err)
 	}
 
-	// TODO remove this with call mediaUpdateUnsafe
-	// Stop existing rtp
-	if d.rtpSession != nil {
-		if err := d.rtpSession.Close(); err != nil {
-			return err
-		}
+	return d.replaceRTPSessionUnsafe(msess)
+}
+
+func (d *DialogMedia) mediaUpdateUnsafe(msess *media.MediaSession) error {
+	return d.replaceRTPSessionUnsafe(msess)
+}
+
+// replaceRTPSessionUnsafe replaces the RTP session after the old monitor has
+// fully stopped. A fork preserves statistics and shared connections; a new
+// session is used when media connections were recreated.
+func (d *DialogMedia) replaceRTPSessionUnsafe(msess *media.MediaSession) error {
+	oldRTPSess := d.rtpSession
+	if oldRTPSess == nil {
+		return fmt.Errorf("RTP Session is nil while trying to update it")
 	}
-
-	rtpSess := media.NewRTPSession(msess)
-	// d.onCloseUnsafe(func() error {
-	// 	return rtpSess.Close()
-	// })
-
-	if err := rtpSess.MonitorBackground(); err != nil {
-		rtpSess.Close()
+	// This will block until read  RTCP is closed fully, which we need before starting new one
+	if err := oldRTPSess.MonitorClose(); err != nil {
 		return err
 	}
 
+	// Same as media, we are forking RTP Session
+	rtpSess := oldRTPSess.Fork(msess)
+	if err := rtpSess.MonitorBackground(); err != nil {
+		return errors.Join(err, rtpSess.Close())
+	}
+
+	// Make sure any current reader is not consuming old media session.
 	d.RTPPacketReader.UpdateRTPSession(rtpSess)
 	d.RTPPacketWriter.UpdateRTPSession(rtpSess)
 
-	// update the reference
 	d.mediaSession = msess
 	d.rtpSession = rtpSess
 	return nil
 }
 
-func (d *DialogMedia) mediaUpdateUnsafe(msess *media.MediaSession) error {
-	// Stop existing rtp
-	if d.rtpSession != nil {
-		if err := d.rtpSession.Close(); err != nil {
-			return err
-		}
+func (d *DialogMedia) registerDialogCallbacks(c *dialogCallbacks) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.mediaHanshaker = d
+	c.onClose = append(c.onClose, d.Close)
+	d.mu.Lock()
+	d.sections = &c.sections
+	d.mu.Unlock()
+}
+
+func (d *DialogMedia) onRemoteSDP(ctx context.Context, remoteSDP []byte, offered bool) error {
+	if remoteSDP == nil {
+		return nil
 	}
 
-	rtpSess := media.NewRTPSession(msess)
-	if err := rtpSess.MonitorBackground(); err != nil {
-		rtpSess.Close()
+	d.mu.Lock()
+	var err error
+	if offered && d.pendingMediaSession != nil {
+		err = d.pendingMediaSession.RemoteSDP(remoteSDP, true)
+		if err == nil {
+			err = d.mediaUpdateUnsafe(d.pendingMediaSession)
+			d.pendingMediaSession = nil
+		}
+	} else {
+		err = d.sdpUpdateUnsafe(remoteSDP, offered)
+	}
+	onMediaUpdate := d.onMediaUpdate
+	sections := d.sections
+	d.mu.Unlock()
+	if err != nil {
 		return err
 	}
+	sections.setPeerSDP(remoteSDP)
+	if onMediaUpdate != nil {
+		onMediaUpdate(d)
+	}
+	return nil
+}
 
-	// d.onCloseUnsafe(func() error {
-	// 	return rtpSess.Close()
-	// })
+func (d *DialogMedia) onLocalSDP(ctx context.Context, answered bool, mode string) ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-	// Make sure any current reader is not consuming old media session
-	d.RTPPacketReader.UpdateRTPSession(rtpSess)
-	d.RTPPacketWriter.UpdateRTPSession(rtpSess)
-
-	// If connection IP changed close
-	// TODO can we make this better?
-	if !d.mediaSession.Laddr.IP.Equal(msess.Laddr.IP) || d.mediaSession.Laddr.Port != msess.Laddr.Port {
-		if err := d.mediaSession.Close(); err != nil {
-			return err
-		}
+	if d.mediaSession == nil {
+		return nil, fmt.Errorf("dialog media is not initialized")
 	}
 
-	// update the reference
-	d.mediaSession = msess
-	d.rtpSession = rtpSess
-	return nil
+	if answered {
+		return d.sections.completeSDP(d.mediaSession.LocalSDP(true)), nil
+	}
+
+	ms := d.mediaSession.Fork()
+	if mode != "" {
+		ms.Mode = mode
+	}
+	d.pendingMediaSession = ms
+	return d.sections.completeSDP(ms.LocalSDP(false)), nil
+}
+
+func (d *DialogMedia) onFinalize(ctx context.Context) error {
+	d.mu.Lock()
+	ms := d.mediaSession
+	d.mu.Unlock()
+	if ms == nil {
+		return nil
+	}
+	return ms.Finalize()
 }
 
 type AudioReaderOption func(d *DialogMedia) error
@@ -340,6 +397,42 @@ func WithAudioReaderMediaProps(p *MediaProps) AudioReaderOption {
 		p.Codec = media.CodecAudioFromSession(d.mediaSession)
 		p.Laddr = d.mediaSession.Laddr.String()
 		p.Raddr = d.mediaSession.Raddr.String()
+		return nil
+	}
+}
+
+// WithAudioReaderJitterBuffer inserts an RTP jitter buffer before the payload reader.
+// Packet duration is derived from the negotiated audio codec.
+func WithAudioReaderJitterBuffer(opts media.RTPJitterBufferOptions) AudioReaderOption {
+	return func(d *DialogMedia) error {
+		if d.mediaSession == nil || d.RTPPacketReader == nil {
+			return fmt.Errorf("no media setup")
+		}
+
+		codec := media.CodecAudioFromSession(d.mediaSession)
+		if codec.SampleDur <= 0 {
+			return fmt.Errorf("invalid audio codec packet duration: %s", codec.SampleDur)
+		}
+
+		reader := d.RTPPacketReader.Reader()
+		if reader == nil {
+			return fmt.Errorf("no RTP reader setup")
+		}
+
+		jitter := media.NewRTPJitterBuffer(reader, codec.SampleDur, opts)
+		d.RTPPacketReader.UpdateReader(jitter)
+
+		// UpdateReader interrupts a potentially blocked RTPSession read. The new
+		// jitter reader uses that same session, so restore normal network reading.
+		if session, ok := reader.(*media.RTPSession); ok {
+			if err := session.Sess.StartRTP(1); err != nil {
+				d.RTPPacketReader.UpdateReader(reader)
+				_ = jitter.Close()
+				return fmt.Errorf("failed to start jitter buffer RTP reader: %w", err)
+			}
+		}
+
+		d.onCloseUnsafe(jitter.Close)
 		return nil
 	}
 }
@@ -360,10 +453,50 @@ func WithAudioReaderRTPStats(hook media.OnRTPReadStats) AudioReaderOption {
 // WithAudioReaderDTMF creates DTMF interceptor
 func WithAudioReaderDTMF(r *DTMFReader) AudioReaderOption {
 	return func(d *DialogMedia) error {
-		r.dtmfReader = media.NewRTPDTMFReader(media.CodecTelephoneEvent8000, d.RTPPacketReader, d.getAudioReader())
-		r.mediaSession = d.mediaSession
+		codec, err := d.dtmfCodec(true)
+		if err != nil {
+			return err
+		}
+		r.dtmfReader = media.NewRTPDTMFReader(codec, d.RTPPacketReader, d.getAudioReader())
+		r.rtpDeadline = d.mediaSession
 
 		d.audioReader = r
+		return nil
+	}
+}
+
+// WithAudioReaderMuter adds a controllable mute stage to the audio reader pipeline.
+func WithAudioReaderMuter(muter *AudioMuterReader) AudioReaderOption {
+	return func(d *DialogMedia) error {
+		if muter == nil {
+			return fmt.Errorf("audio reader muter is nil")
+		}
+		muter.Reader = d.getAudioReader()
+		d.audioReader = muter
+		return nil
+	}
+}
+
+// WithAudioReaderStopper adds a controllable stop stage to the audio reader pipeline.
+func WithAudioReaderStopper(stopper *AudioStopperReader) AudioReaderOption {
+	return func(d *DialogMedia) error {
+		if stopper == nil {
+			return fmt.Errorf("audio reader stopper is nil")
+		}
+		stopper.Reader = d.getAudioReader()
+		d.audioReader = stopper
+		return nil
+	}
+}
+
+func WithAudioReaderPCMMonitor(mon *audio.MonitorPCMReader, w io.Writer) AudioReaderOption {
+	return func(d *DialogMedia) error {
+		codec := media.CodecAudioFromSession(d.mediaSession)
+		if err := mon.Init(w, codec, d.getAudioReader()); err != nil {
+			return err
+		}
+		mon.FlushOnError = true // It will flush on writer stop
+		d.audioReader = mon
 		return nil
 	}
 }
@@ -434,12 +567,65 @@ func WithAudioWriterRTPStats(hook media.OnRTPWriteStats) AudioWriterOption {
 	}
 }
 
-// WithAudioWriterDTMF creates DTMF interceptor
+// WithAudioWriterDTMF adds DTMF into audio pipeline
 func WithAudioWriterDTMF(r *DTMFWriter) AudioWriterOption {
 	return func(d *DialogMedia) error {
-		r.dtmfWriter = media.NewRTPDTMFWriter(media.CodecTelephoneEvent8000, d.RTPPacketWriter, d.getAudioWriter())
-		r.mediaSession = d.mediaSession
+		codec, err := d.dtmfCodec(false)
+		if err != nil {
+			return err
+		}
+		r.dtmfWriter = media.NewRTPDTMFWriter(codec, d.RTPPacketWriter, d.getAudioWriter())
 		d.audioWriter = r
+		return nil
+	}
+}
+
+// WithAudioWriterMuter adds a controllable mute stage to the audio writer pipeline.
+func WithAudioWriterMuter(muter *AudioMuterWriter) AudioWriterOption {
+	return func(d *DialogMedia) error {
+		if muter == nil {
+			return fmt.Errorf("audio writer muter is nil")
+		}
+		muter.Writer = d.getAudioWriter()
+		d.audioWriter = muter
+		return nil
+	}
+}
+
+// WithAudioWriterStopper adds a controllable stop stage to the audio writer pipeline.
+func WithAudioWriterStopper(stopper *AudioStopperWriter) AudioWriterOption {
+	return func(d *DialogMedia) error {
+		if stopper == nil {
+			return fmt.Errorf("audio writer stopper is nil")
+		}
+		stopper.Writer = d.getAudioWriter()
+		d.audioWriter = stopper
+		return nil
+	}
+}
+
+// WithAudioWriterComfortNoise adds explicit RFC 3389 comfort-noise writes to
+// the audio pipeline. It does not advertise CN in SDP or schedule packets.
+func WithAudioWriterComfortNoise(w *ComfortNoiseWriter) AudioWriterOption {
+	return func(d *DialogMedia) error {
+		if w == nil {
+			return fmt.Errorf("comfort noise writer is nil")
+		}
+		w.comfortNoiseWriter = media.NewRTPComfortNoiseWriter(d.RTPPacketWriter, d.getAudioWriter())
+		d.audioWriter = w
+		return nil
+	}
+}
+
+// WithAudioWriterMonitor initializes and adds PCM monitor in audio pipeline. It records and decodes stream into PCM.
+func WithAudioWriterMonitor(mon *audio.MonitorPCMWriter, w io.Writer) AudioWriterOption {
+	return func(d *DialogMedia) error {
+		codec := media.CodecAudioFromSession(d.mediaSession)
+		if err := mon.Init(w, codec, d.getAudioWriter()); err != nil {
+			return err
+		}
+		mon.FlushOnError = true // It will flush on writer stop
+		d.audioWriter = mon
 		return nil
 	}
 }
@@ -517,23 +703,13 @@ func (d *DialogMedia) PlaybackCreate() (AudioPlayback, error) {
 
 // PlaybackControlCreate creates playback for audio with controls like mute unmute
 func (d *DialogMedia) PlaybackControlCreate() (AudioPlaybackControl, error) {
-	// NOTE we should avoid returning pointers for any IN dialplan to avoid heap
-	mprops := MediaProps{}
-	w := d.audioWriterProps(&mprops)
-
-	if w == nil {
-		return AudioPlaybackControl{}, fmt.Errorf("no media setup")
+	p, err := d.PlaybackCreate()
+	if err != nil {
+		return AudioPlaybackControl{}, err
 	}
 	// Audio is controled via audio reader/writer
-	control := &audioControl{
-		Writer: w,
-	}
-
-	p := AudioPlaybackControl{
-		AudioPlayback: NewAudioPlayback(control, mprops.Codec),
-		control:       control,
-	}
-	return p, nil
+	control := NewAudioPlaybackControl(p)
+	return control, nil
 }
 
 // PlaybackRingtoneCreate is creating playback for ringtone
@@ -693,10 +869,31 @@ func (d *DialogMedia) StartRTP(rw int8, dur time.Duration) error {
 	return d.mediaSession.StartRTP(rw)
 }
 
+type rtpDTMFDeadline interface {
+	StopRTP(rw int8, dur time.Duration) error
+	StartRTP(rw int8) error
+}
+
 type DTMFReader struct {
-	mediaSession *media.MediaSession
-	dtmfReader   *media.RTPDtmfReader
-	onDTMF       func(dtmf rune) error
+	rtpDeadline rtpDTMFDeadline
+	dtmfReader  *media.RTPDtmfReader
+	onDTMF      func(dtmf rune) error
+}
+
+func (d *DialogMedia) dtmfCodec(receive bool) (media.Codec, error) {
+	if d.mediaSession == nil {
+		return media.Codec{}, fmt.Errorf("no media setup")
+	}
+	for _, codec := range d.mediaSession.CommonCodecs() {
+		if !codec.Matches(media.CodecTelephoneEvent8000) {
+			continue
+		}
+		if receive {
+			codec.PayloadType = codec.PayloadTypeRecv()
+		}
+		return codec, nil
+	}
+	return media.Codec{}, fmt.Errorf("telephone-event/8000 codec is not negotiated")
 }
 
 // AudioReaderDTMF is DTMF over RTP. It reads audio and provides hook for dtmf while listening for audio
@@ -706,9 +903,13 @@ func (m *DialogMedia) AudioReaderDTMF() (*DTMFReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	codec, err := m.dtmfCodec(true)
+	if err != nil {
+		return nil, err
+	}
 	return &DTMFReader{
-		dtmfReader:   media.NewRTPDTMFReader(media.CodecTelephoneEvent8000, m.RTPPacketReader, ar),
-		mediaSession: m.mediaSession,
+		dtmfReader:  media.NewRTPDTMFReader(codec, m.RTPPacketReader, ar),
+		rtpDeadline: m.mediaSession,
 	}, nil
 }
 
@@ -727,7 +928,7 @@ func (d *DTMFReader) Listen(onDTMF func(dtmf rune) error, dur time.Duration) err
 
 // readDeadline(reads RTP until
 func (d *DTMFReader) readDeadline(buf []byte, dur time.Duration) (n int, err error) {
-	mediaSession := d.mediaSession
+	mediaSession := d.rtpDeadline
 	if dur > 0 {
 		// Stop RTP
 		mediaSession.StopRTP(1, dur)
@@ -759,8 +960,7 @@ func (d *DTMFReader) Read(buf []byte) (n int, err error) {
 }
 
 type DTMFWriter struct {
-	mediaSession *media.MediaSession
-	dtmfWriter   *media.RTPDtmfWriter
+	dtmfWriter *media.RTPDtmfWriter
 }
 
 func (m *DialogMedia) AudioWriterDTMF() (*DTMFWriter, error) {
@@ -768,10 +968,13 @@ func (m *DialogMedia) AudioWriterDTMF() (*DTMFWriter, error) {
 	if err != nil {
 		return nil, err
 	}
+	codec, err := m.dtmfCodec(false)
+	if err != nil {
+		return nil, err
+	}
 
 	return &DTMFWriter{
-		dtmfWriter:   media.NewRTPDTMFWriter(media.CodecTelephoneEvent8000, m.RTPPacketWriter, aw),
-		mediaSession: m.mediaSession,
+		dtmfWriter: media.NewRTPDTMFWriter(codec, m.RTPPacketWriter, aw),
 	}, nil
 }
 
@@ -787,4 +990,27 @@ func (w *DTMFWriter) AudioWriter() *media.RTPDtmfWriter {
 // Write exposes as io.Writer that can be used as AudioWriter
 func (w *DTMFWriter) Write(buf []byte) (n int, err error) {
 	return w.dtmfWriter.Write(buf)
+}
+
+// ComfortNoiseWriter exposes explicit comfort-noise writes while remaining an
+// io.Writer for ordinary encoded audio.
+type ComfortNoiseWriter struct {
+	comfortNoiseWriter *media.RTPComfortNoiseWriter
+}
+
+// WriteComfortNoise sends one PT 13 comfort-noise packet. Level is attenuation
+// in -dBov and must be between 0 and 127.
+func (w *ComfortNoiseWriter) WriteComfortNoise(level uint8) error {
+	if w.comfortNoiseWriter == nil {
+		return fmt.Errorf("comfort noise writer is not initialized")
+	}
+	return w.comfortNoiseWriter.WriteComfortNoise(level)
+}
+
+// Write forwards ordinary encoded audio through the configured pipeline.
+func (w *ComfortNoiseWriter) Write(buf []byte) (n int, err error) {
+	if w.comfortNoiseWriter == nil {
+		return 0, fmt.Errorf("comfort noise writer is not initialized")
+	}
+	return w.comfortNoiseWriter.Write(buf)
 }

@@ -21,12 +21,12 @@ func TestFeatureCodesNormalize(t *testing.T) {
 func TestValidateFeaturesDuplicate(t *testing.T) {
 	cfg := &Config{
 		Features: FeaturesConfig{
-			Redial:       "*66",
-			CallReturn:   "*66",
-			Transfer:     "*77",
-			Park:         "*85",
-			ParkRetrieve: "*86",
-			DNDActivate:  "*78",
+			Redial:        "*66",
+			CallReturn:    "*66",
+			Transfer:      "*77",
+			Park:          "*85",
+			ParkRetrieve:  "*86",
+			DNDActivate:   "*78",
 			DNDDeactivate: "*79",
 		},
 	}

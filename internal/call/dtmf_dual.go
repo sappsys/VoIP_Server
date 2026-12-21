@@ -5,10 +5,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"time"
 
-	diagomedia "github.com/emiago/diago/media"
 	diaudio "github.com/emiago/diago/audio"
+	diagomedia "github.com/emiago/diago/media"
 	"github.com/sappsys/VoIP_Server/internal/media/pcmcodec"
 )
 
@@ -54,7 +55,7 @@ func newDualDTMFCollector(
 			return nil, err
 		}
 		d.inband = newInbandDetector()
-	} else if audioCodec.Name == "G722" || audioCodec.PayloadType == 9 {
+	} else if strings.EqualFold(audioCodec.Name, "G722") || audioCodec.PayloadType == 9 {
 		h, err := pcmcodec.New(audioCodec)
 		if err != nil {
 			return nil, err
@@ -102,7 +103,7 @@ func (d *dualDTMFCollector) isAudioPacket(pt uint8) bool {
 	if pt == d.audioCodec.PayloadType {
 		return true
 	}
-	if d.audioCodec.Name == "G722" && pt == 9 {
+	if strings.EqualFold(d.audioCodec.Name, "G722") && pt == 9 {
 		return true
 	}
 	return false

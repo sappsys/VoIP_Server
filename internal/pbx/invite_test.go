@@ -16,29 +16,6 @@ func TestInviteFlowRecordsHistory(t *testing.T) {
 	}
 }
 
-func TestParkThenRetrieveLifecycle(t *testing.T) {
-	srv, _, _ := newTestServerLight(t)
-	ac := &call.ActiveCall{
-		CallerExt: "101", CalleeExt: "102",
-		In: testInviteDialog("parked-call", "101", "102"),
-	}
-	srv.registry.Register(ac)
-
-	heldIn, heldOut := ac.StealHeldLeg("101")
-	srv.park.Park("101", heldIn, heldOut, nil)
-	if !srv.park.Has("101") {
-		t.Fatal("park slot missing")
-	}
-
-	pc := srv.park.Retrieve("101")
-	if pc == nil {
-		t.Fatal("retrieve failed")
-	}
-	if srv.park.Has("101") {
-		t.Fatal("slot should be empty after retrieve")
-	}
-}
-
 func TestTransferReadyIntercept(t *testing.T) {
 	srv, _, _ := newTestServerLight(t)
 	ac := &call.ActiveCall{

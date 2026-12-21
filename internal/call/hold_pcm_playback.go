@@ -15,15 +15,13 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/media/tones"
 )
 
-const holdRTPRetryDelay = 50 * time.Millisecond
-
 // holdMediaViaPCMCodec reports whether hold MOH/dial tone should use pcmcodec +
 // WriteSamples instead of diago AudioPlayback (survives RTP session replacement).
 func holdMediaViaPCMCodec(sess diago.DialogSession) bool {
 	if sess == nil {
 		return false
 	}
-	m := sess.Media()
+	m := legMedia(sess)
 	if m == nil || m.MediaSession() == nil {
 		return false
 	}
@@ -40,37 +38,145 @@ func toneViaPCMCodec(sess diago.DialogSession) bool {
 }
 
 func rtpPacketWriterForSession(sess diago.DialogSession) *diagomedia.RTPPacketWriter {
-	if sess == nil {
-		return nil
+	if m := legMedia(sess); m != nil {
+		return m.RTPPacketWriter
 	}
-	switch s := sess.(type) {
-	case *diago.DialogServerSession:
-		return s.RTPPacketWriter
-	case *diago.DialogClientSession:
-		return s.RTPPacketWriter
-	default:
-		return nil
+	return nil
+}
+
+// pcmSource returns the next n samples of 8 kHz PCM, or nil when it has ended.
+type pcmSource func(n int) []int16
+
+func toneSource(tone tones.Tone) pcmSource {
+	gen := tones.NewGenerator(tone)
+	return func(n int) []int16 {
+		buf := make([]byte, n*2)
+		if _, err := io.ReadFull(gen, buf); err != nil {
+			return nil
+		}
+		samples := make([]int16, n)
+		for i := range samples {
+			samples[i] = int16(binary.LittleEndian.Uint16(buf[i*2:]))
+		}
+		return samples
 	}
 }
 
-func holdCodecHandler(sess diago.DialogSession) (diagomedia.Codec, *pcmcodec.Handler, *diagomedia.RTPPacketWriter, bool) {
-	m := sess.Media()
-	if m == nil || m.MediaSession() == nil {
-		return diagomedia.Codec{}, nil, nil, false
+// clipSource plays samples once; the last frame is padded with silence.
+func clipSource(samples []int16) pcmSource {
+	return func(n int) []int16 {
+		if len(samples) == 0 {
+			return nil
+		}
+		frame := make([]int16, n)
+		samples = samples[copy(frame, samples):]
+		return frame
 	}
-	codec, ok := audiobridge.NegotiatedCodec(m.MediaSession())
-	if !ok {
-		return diagomedia.Codec{}, nil, nil, false
+}
+
+// promptLeadIn is silence before the first announcement of a call. Phones are still
+// opening their audio path then, and would clip or distort the first words.
+const promptLeadIn = 500 * time.Millisecond
+
+func withLeadIn(samples []int16) []int16 {
+	silence := int(promptLeadIn.Seconds() * 8000)
+	return append(make([]int16, silence, silence+len(samples)), samples...)
+}
+
+// playlistSource plays the tracks in order and starts over after the last one
+// (REQ-HOLD-2). It ends only when none of the tracks can be read.
+func playlistSource(tracks []string, log *slog.Logger) pcmSource {
+	next := 0
+	cur := clipSource(nil)
+	return func(n int) []int16 {
+		for tried := 0; ; tried++ {
+			if frame := cur(n); frame != nil {
+				return frame
+			}
+			if tried >= len(tracks) {
+				return nil
+			}
+			path := tracks[next%len(tracks)]
+			next++
+			samples, err := loadAudio8k(path)
+			if err != nil {
+				if log != nil {
+					log.Warn("moh track skipped", "path", path, "error", err)
+				}
+				continue
+			}
+			cur = clipSource(samples)
+		}
 	}
-	handler, err := pcmcodec.New(codec)
-	if err != nil {
-		return codec, nil, nil, false
+}
+
+// playPCM sends src to a leg in real time until src ends (true) or ctx or the call
+// does (false). Codec and RTP writer are looked up for every frame, so playback
+// survives re-INVITEs; while the leg may not send, src is paused.
+func playPCM(
+	ctx context.Context,
+	callDone context.Context,
+	sess diago.DialogSession,
+	src pcmSource,
+	log *slog.Logger,
+	bytesSent *atomic.Int64,
+) bool {
+	var (
+		codec   diagomedia.Codec
+		handler *pcmcodec.Handler
+		ticker  = time.NewTicker(20 * time.Millisecond)
+		marker  = true // first packet of a talkspurt (RFC 3551 4.1)
+	)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+		if ctxDone(callDone, ctx) {
+			return false
+		}
+		if !pcmToneCanSend(sess) {
+			marker = true
+			continue
+		}
+		cur, ok := audiobridge.NegotiatedCodec(legMedia(sess).MediaSession())
+		if !ok {
+			continue
+		}
+		if handler == nil || cur != codec {
+			h, err := pcmcodec.New(cur)
+			if err != nil {
+				continue
+			}
+			codec, handler = cur, h
+			ticker.Reset(time.Duration(h.HubFrameSamples()) * time.Second / 8000)
+		}
+		pw := rtpPacketWriterForSession(sess)
+		if pw == nil {
+			continue
+		}
+		frame := src(handler.HubFrameSamples())
+		if frame == nil {
+			return true
+		}
+		payload, err := handler.Encode(frame)
+		if err != nil || len(payload) == 0 {
+			continue
+		}
+		if _, err := pw.WriteSamples(payload, uint32(len(frame)), marker, codec.PayloadType); err != nil {
+			if log != nil {
+				log.Debug("playback rtp write", "codec", codec.Name, "error", err)
+			}
+			continue
+		}
+		marker = false
+		if bytesSent != nil {
+			bytesSent.Add(int64(len(payload)))
+		}
 	}
-	pw := rtpPacketWriterForSession(sess)
-	if pw == nil {
-		return codec, nil, nil, false
-	}
-	return codec, handler, pw, true
 }
 
 func runPCMCodecToneLoop(
@@ -82,57 +188,10 @@ func runPCMCodecToneLoop(
 	bytesSent *atomic.Int64,
 ) {
 	defer recoverHoldPlayback("pcm_tone", log)
-
-	gen := tones.NewGenerator(tone)
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		if ctxDone(callDone, ctx) {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		if !pcmToneCanSend(sess) {
-			continue
-		}
-		codec, handler, pw, ok := holdCodecHandler(sess)
-		if !ok {
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		frameSamples := handler.HubFrameSamples()
-		pcmBuf := make([]byte, frameSamples*2)
-		if _, err := io.ReadFull(gen, pcmBuf); err != nil {
-			return
-		}
-		samples := make([]int16, frameSamples)
-		for i := 0; i < frameSamples; i++ {
-			samples[i] = int16(binary.LittleEndian.Uint16(pcmBuf[i*2 : i*2+2]))
-		}
-		payload, err := handler.Encode(samples)
-		if err != nil {
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		if _, err := pw.WriteSamples(payload, codec.SampleTimestamp(), false, codec.PayloadType); err != nil {
-			if log != nil {
-				log.Debug("hold tone rtp retry", "codec", codec.Name, "error", err)
-			}
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		if bytesSent != nil {
-			bytesSent.Add(int64(len(payload)))
-		}
-	}
+	playPCM(ctx, callDone, sess, toneSource(tone), log, bytesSent)
 }
 
-// runPCMCodecMOHLoop streams MOH WAV tracks (or generated tone) via pcmcodec RTP writes.
-// Re-reads the RTP writer each frame so MOH survives held-party SDP re-INVITEs.
+// runPCMCodecMOHLoop streams the MOH tracks, or a generated tone if none is usable.
 func runPCMCodecMOHLoop(
 	ctx context.Context,
 	callDone context.Context,
@@ -143,111 +202,13 @@ func runPCMCodecMOHLoop(
 	bytesSent *atomic.Int64,
 ) {
 	defer recoverHoldPlayback("pcm_moh", log)
-
-	tone := fallback
-	if len(tone.Frequencies) == 0 {
-		tone = fallbackMOHTone(tones.DefaultProfile())
-	}
-
-	for {
-		if ctxDone(callDone, ctx) {
-			return
-		}
-		if !pcmToneCanSend(sess) {
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-
-		played := false
-		for _, path := range tracks {
-			if ctxDone(callDone, ctx) {
-				return
-			}
-			if streamMOHWAVPCM(ctx, callDone, sess, path, log, bytesSent) {
-				played = true
-				break
-			}
-			if log != nil {
-				log.Debug("moh wav pcm stream failed, trying next track", "path", path)
-			}
-		}
-		if played {
-			continue
-		}
-		runPCMCodecToneLoop(ctx, callDone, sess, tone, log, bytesSent)
+	if !playPCM(ctx, callDone, sess, playlistSource(tracks, log), log, bytesSent) {
 		return
 	}
-}
-
-func streamMOHWAVPCM(
-	ctx context.Context,
-	callDone context.Context,
-	sess diago.DialogSession,
-	path string,
-	log *slog.Logger,
-	bytesSent *atomic.Int64,
-) bool {
-	codec, handler, _, ok := holdCodecHandler(sess)
-	if !ok {
-		return false
+	if len(fallback.Frequencies) == 0 {
+		fallback = fallbackMOHTone(tones.DefaultProfile())
 	}
-	pcmBytes, err := loadWavPCMForCodec(path, codec)
-	if err != nil {
-		if log != nil {
-			log.Debug("moh wav load failed", "path", path, "error", err)
-		}
-		return false
-	}
-	samples, err := pcmBytesToInt16(pcmBytes)
-	if err != nil {
-		return false
-	}
-
-	frameSamples := handler.HubFrameSamples()
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-
-	offset := 0
-	for {
-		if ctxDone(callDone, ctx) {
-			return true
-		}
-		if !pcmToneCanSend(sess) {
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return true
-		case <-ticker.C:
-		}
-
-		codec, handler, pw, ok := holdCodecHandler(sess)
-		if !ok {
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		if offset+frameSamples > len(samples) {
-			return true
-		}
-		frame := samples[offset : offset+frameSamples]
-		offset += frameSamples
-		payload, err := handler.Encode(frame)
-		if err != nil {
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		if _, err := pw.WriteSamples(payload, codec.SampleTimestamp(), false, codec.PayloadType); err != nil {
-			if log != nil {
-				log.Debug("moh wav rtp retry", "path", path, "error", err)
-			}
-			time.Sleep(holdRTPRetryDelay)
-			continue
-		}
-		if bytesSent != nil {
-			bytesSent.Add(int64(len(payload)))
-		}
-	}
+	playPCM(ctx, callDone, sess, toneSource(fallback), log, bytesSent)
 }
 
 func ctxDone(callDone, ctx context.Context) bool {
@@ -270,7 +231,7 @@ func pcmToneCanSend(sess diago.DialogSession) bool {
 	if sess == nil {
 		return false
 	}
-	m := sess.Media()
+	m := legMedia(sess)
 	if m == nil || m.MediaSession() == nil {
 		return false
 	}

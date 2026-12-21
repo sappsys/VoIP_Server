@@ -36,11 +36,8 @@ func (r *PCMReader) Read(p []byte) (int, error) {
 			continue
 		}
 		samples, err := r.Handler.Decode(r.buf[:n])
-		if err != nil {
-			return 0, err
-		}
-		if len(samples) == 0 {
-			continue
+		if err != nil || len(samples) == 0 {
+			continue // one undecodable packet must not end the stream
 		}
 		r.scratch = samplesToBytesLE(samples)
 	}
@@ -71,21 +68,30 @@ func (w *PCMWriter) Write(p []byte) (int, error) {
 	if len(p)%2 != 0 {
 		return 0, io.ErrShortWrite
 	}
-	samples := bytesLEToSamples(p)
+	return len(p), w.WriteSamples(bytesLEToSamples(p))
+}
+
+// WriteSamples encodes PCM samples; a partial frame is kept for the next call.
+func (w *PCMWriter) WriteSamples(samples []int16) error {
 	w.pending = append(w.pending, samples...)
 	frame := w.Handler.HubFrameSamples()
 	for len(w.pending) >= frame {
 		chunk := w.pending[:frame]
 		enc, err := w.Handler.Encode(chunk)
 		if err != nil {
-			return len(p), err
+			w.pending = w.pending[:0]
+			return err
 		}
 		if len(enc) > 0 {
 			if _, err := w.Writer.Write(enc); err != nil {
-				return len(p), err
+				w.pending = w.pending[:0]
+				return err
 			}
 		}
 		w.pending = w.pending[frame:]
 	}
-	return len(p), nil
+	return nil
 }
+
+// Reset drops a partial frame, after a gap in the source.
+func (w *PCMWriter) Reset() { w.pending = w.pending[:0] }

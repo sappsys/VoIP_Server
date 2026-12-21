@@ -2,90 +2,66 @@ package audiobridge
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
-	"github.com/emiago/diago/audio"
-	diagomedia "github.com/emiago/diago/media"
 	"github.com/sappsys/VoIP_Server/internal/media/pcmcodec"
 )
 
 const conferenceFrameSamples = 160 // 20 ms at 8 kHz
 
-// FanoutTranscoded reads PCM from src and writes transcoded audio to each destination leg.
-func FanoutTranscoded(ctx context.Context, log *slog.Logger, src SessionLeg, dsts []SessionLeg) error {
-	if src == nil || len(dsts) == 0 {
-		return nil
-	}
-	srcCodec, ok := NegotiatedCodec(src.MediaSession())
-	if !ok || !CanTranscode(srcCodec) {
-		return fmt.Errorf("fanout: source codec not transcodable")
-	}
-	rawR, err := src.AudioReader()
-	if err != nil {
-		return err
-	}
-	pcmR, err := pcmcodec.NewPCMReader(srcCodec, rawR)
-	if err != nil {
-		return err
-	}
+// Fanout sends one source to any number of legs, which may come and go.
+type Fanout struct {
+	mu  sync.Mutex
+	out map[*pcmcodec.PCMWriter]struct{}
+}
 
-	type encodedLeg struct {
-		w *pcmcodec.PCMWriter
+// Add lets leg hear the source until remove is called.
+func (f *Fanout) Add(leg SessionLeg) (remove func(), err error) {
+	w, err := NewPCMLegWriter(leg)
+	if err != nil {
+		return nil, err
 	}
-	var out []encodedLeg
-	for _, d := range dsts {
-		if d == nil {
-			continue
-		}
-		codec, ok := NegotiatedCodec(d.MediaSession())
-		if !ok || !CanTranscode(codec) {
-			return fmt.Errorf("fanout: destination codec %v not transcodable", codec.Name)
-		}
-		relayW, err := audioRelayWriter(d, codec)
-		if err != nil {
-			return err
-		}
-		pcmW, err := pcmcodec.NewPCMWriter(codec, relayW)
-		if err != nil {
-			return err
-		}
-		out = append(out, encodedLeg{w: pcmW})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.out == nil {
+		f.out = make(map[*pcmcodec.PCMWriter]struct{})
 	}
-	if len(out) == 0 {
-		return nil
-	}
+	f.out[w] = struct{}{}
+	return func() {
+		f.mu.Lock()
+		delete(f.out, w)
+		f.mu.Unlock()
+	}, nil
+}
 
-	buf := make([]byte, diagomedia.RTPBufSize)
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		n, err := pcmR.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			for _, leg := range out {
-				if _, werr := leg.w.Write(chunk); werr != nil && log != nil {
-					log.Debug("fanout write ended", "error", werr)
-				}
-			}
-		}
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil
-			}
-			if err == io.EOF {
-				return nil
-			}
-			return err
-		}
+// Write sends 8 kHz PCM to all legs. A leg that cannot be written to does not
+// affect the others.
+func (f *Fanout) Write(pcm []int16) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for w := range f.out {
+		_ = w.WriteSamples(pcm)
 	}
+}
+
+// NewPCMLegWriter encodes 8 kHz PCM to the leg's codec and sends it as RTP.
+func NewPCMLegWriter(leg SessionLeg) (*pcmcodec.PCMWriter, error) {
+	if leg == nil {
+		return nil, fmt.Errorf("nil leg")
+	}
+	codec, ok := NegotiatedCodec(LegMediaSession(leg))
+	if !ok || !CanTranscode(codec) {
+		return nil, fmt.Errorf("codec %s not transcodable", codec.Name)
+	}
+	w, err := audioRelayWriter(leg, codec)
+	if err != nil {
+		return nil, err
+	}
+	return pcmcodec.NewPCMWriter(codec, w)
 }
 
 // ConferenceMixer mixes multiple legs in PCM with per-leg transcoding.
@@ -98,12 +74,11 @@ type ConferenceMixer struct {
 }
 
 type confLeg struct {
-	id       string
-	leg      SessionLeg
-	pcmW     *pcmcodec.PCMWriter
-	cancel   context.CancelFunc
-	latest   []int16
-	latestMu sync.Mutex
+	id     string
+	leg    SessionLeg
+	pcmW   *pcmcodec.PCMWriter
+	cancel context.CancelFunc
+	in     *pcmJitterBuffer
 }
 
 func NewConferenceMixer(log *slog.Logger) *ConferenceMixer {
@@ -145,25 +120,9 @@ func (m *ConferenceMixer) Add(leg SessionLeg) error {
 		return fmt.Errorf("conference: nil leg")
 	}
 	id := legID(leg)
-	codec, ok := NegotiatedCodec(leg.MediaSession())
-	if !ok || !CanTranscode(codec) {
-		return fmt.Errorf("conference: codec not transcodable")
-	}
-	relayW, err := audioRelayWriter(leg, codec)
+	pcmW, err := NewPCMLegWriter(leg)
 	if err != nil {
-		return err
-	}
-	pcmW, err := pcmcodec.NewPCMWriter(codec, relayW)
-	if err != nil {
-		return err
-	}
-	rawR, err := leg.AudioReader()
-	if err != nil {
-		return err
-	}
-	pcmR, err := pcmcodec.NewPCMReader(codec, rawR)
-	if err != nil {
-		return err
+		return fmt.Errorf("conference: %w", err)
 	}
 
 	readCtx, readCancel := context.WithCancel(context.Background())
@@ -172,7 +131,7 @@ func (m *ConferenceMixer) Add(leg SessionLeg) error {
 		leg:    leg,
 		pcmW:   pcmW,
 		cancel: readCancel,
-		latest: make([]int16, conferenceFrameSamples),
+		in:     newPCMJitterBuffer(),
 	}
 
 	m.mu.Lock()
@@ -196,87 +155,57 @@ func (m *ConferenceMixer) Add(leg SessionLeg) error {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.readLoop(readCtx, cl, pcmR)
+		defer readCancel()
+		_ = ReadLegPCM(readCtx, leg, cl.in.push)
 	}()
 	return nil
-}
-
-func (m *ConferenceMixer) readLoop(ctx context.Context, cl *confLeg, pcmR *pcmcodec.PCMReader) {
-	defer cl.cancel()
-	buf := make([]byte, conferenceFrameSamples*4)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		n, err := readWithContext(ctx, pcmR, buf)
-		if n > 0 {
-			samples := pcmcodecBytesToSamples(buf[:n])
-			if len(samples) == 0 {
-				continue
-			}
-			cl.latestMu.Lock()
-			if len(samples) >= conferenceFrameSamples {
-				copy(cl.latest, samples[len(samples)-conferenceFrameSamples:])
-			} else {
-				off := conferenceFrameSamples - len(samples)
-				copy(cl.latest, cl.latest[len(samples):])
-				copy(cl.latest[off:], samples)
-			}
-			cl.latestMu.Unlock()
-		}
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			return
-		}
-	}
 }
 
 func (m *ConferenceMixer) mixLoop(ctx context.Context) {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	mixBuf := make([]byte, conferenceFrameSamples*2)
+	total := make([]int32, conferenceFrameSamples)
+	out := make([]int16, conferenceFrameSamples)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.mu.Lock()
-			legs := make([]*confLeg, 0, len(m.legs))
-			for _, l := range m.legs {
-				legs = append(legs, l)
+		}
+		m.mu.Lock()
+		legs := make([]*confLeg, 0, len(m.legs))
+		for _, l := range m.legs {
+			legs = append(legs, l)
+		}
+		m.mu.Unlock()
+
+		// A participant with nothing buffered (muted, on hold, lost packets) adds
+		// silence. Repeating its last frame would be heard as a buzz.
+		clear(total)
+		frames := make([][]int16, len(legs))
+		for i, l := range legs {
+			frames[i] = l.in.popFrame(conferenceFrameSamples)
+			for j, s := range frames[i] {
+				total[j] += int32(s)
 			}
-			m.mu.Unlock()
-			if len(legs) < 2 {
-				return
+		}
+		for i, l := range legs {
+			for j := range out {
+				v := total[j]
+				if frames[i] != nil {
+					v -= int32(frames[i][j]) // nobody hears themselves
+				}
+				out[j] = clip16(v)
 			}
-			for _, target := range legs {
-				for i := range mixBuf {
-					mixBuf[i] = 0
-				}
-				for _, src := range legs {
-					if src.id == target.id {
-						continue
-					}
-					src.latestMu.Lock()
-					frame := append([]int16(nil), src.latest...)
-					src.latestMu.Unlock()
-					if len(frame) != conferenceFrameSamples {
-						continue
-					}
-					frameBytes := make([]byte, conferenceFrameSamples*2)
-					pcmcodecSamplesToBytes(frame, frameBytes)
-					audio.PCMMix(mixBuf, mixBuf, frameBytes)
-				}
-				if _, err := target.pcmW.Write(mixBuf); err != nil && m.log != nil {
-					m.log.Debug("conference mix write ended", "leg", target.id, "error", err)
-				}
+			if err := l.pcmW.WriteSamples(out); err != nil && m.log != nil && ctx.Err() == nil {
+				m.log.Debug("conference mix write", "leg", l.id, "error", err)
 			}
 		}
 	}
+}
+
+func clip16(v int32) int16 {
+	return int16(max(math.MinInt16, min(math.MaxInt16, v)))
 }
 
 func legID(leg SessionLeg) string {

@@ -17,7 +17,7 @@ The server is a SIP PBX built on:
 Two-party calls, hold/MOH, transfer, and conferencing all route audio through
 the PCM bridge so that mixed-codec endpoints interoperate with low latency.
 
-Reference deployment: extensions **110** and **111**, password `andy`, server on
+Reference deployment: extensions **110** and **111**, server on
 the LAN. Extensions are numbered **100–499**, hunt groups **500–599**,
 conference rooms **600–699**, paging `*80`–`*99`.
 
@@ -187,27 +187,31 @@ regress. These are guarded by requirement tests.
 | Requirement | Unit tests | Integration tests |
 |-------------|-----------|-------------------|
 | REQ-CALL-1 | `requirements_signalling_test.go` (`TestREQ_CALL_GeographicRingProfilesDiffer`, `TestREQ_CALL_RingbackOnRingingResponses`, `TestREQ_CALL_BridgeUsesConfiguredTones`) | `call_flows_integration_test.go` (`TestREQ_CALL_RingbackWhileRinging`) |
-| REQ-CALL-2 | `requirements_signalling_test.go` (`TestREQ_CALL_BusyDuration*`) | `call_flows_integration_test.go` (`TestREQ_CALL_BusyThenHangupWhenUnavailable`) |
+| REQ-CALL-2 | `requirements_signalling_test.go` (`TestREQ_CALL_BusyDuration*`) | `call_flows_integration_test.go` (`TestREQ_CALL_BusyThenHangupWhenUnavailable`), `services_integration_test.go` (`TestREQ_CALL_NoAnswerGivesBusyAndCancelsPhone`, `TestREQ_CALL_DeadPhoneGivesBusy`), `announcement_integration_test.go` |
 | REQ-CALL-3 | `bridge_lifecycle_test.go` | `call_flows_integration_test.go` (`TestREQ_CALL_AnsweredCallHasTwoWayAudio`) |
 | REQ-CALL-4 | `registry_test.go` | `call_flows_integration_test.go` (`TestREQ_CALL_HangupReleasesPeer`) |
 | REQ-HOLD-1/2 | `requirements_hold_enter_test.go` (`TestREQ_HOLD_EnterStartsDialToneAndMOH`), `requirements_hold_moh_codec_test.go` | `hold_integration_test.go` (`TestREQ_HOLD_CallerHoldDialToneAndMOH`, `TestREQ_HOLD_CalleeHoldDialToneAndMOH`) |
-| REQ-HOLD-3 | `requirements_bridge_test.go` (`TestREQ_HOLD_LeaveRestartsBridgeAfterPrepare`) | `hold_integration_test.go` (`TestREQ_HOLD_UnholdRestoresAudio`, `TestREQ_HOLD_UnholdRestoresRTP`) |
+| REQ-HOLD-3 | `requirements_bridge_test.go` (`TestREQ_HOLD_LeaveRestartsBridgeAfterPrepare`) | `hold_integration_test.go` (`TestREQ_HOLD_UnholdRestoresAudio`, `TestREQ_HOLD_UnholdRestoresRTP`), `hold_toggle_integration_test.go` (`TestREQ_HOLD_QuickResume`) |
 | REQ-HOLD-4/5 | `requirements_hold_test.go`, `requirements_hold_leave_test.go` | `hold_integration_test.go` (`TestREQ_HOLD_StableAfterDialToneReinvite`) |
 | REQ-XFER-1 | `pbx/requirements_transfer_test.go` (`TestREQ_XFER_ConsultLegLinkedWhileOnHold`) | `transfer_integration_test.go` |
-| REQ-XFER-2 | `pbx/requirements_transfer_test.go` (`TestREQ_XFER_BlindTransferUsesReferHandler`) | `transfer_integration_test.go` (`TestREQ_XFER_BlindTransferBridgesTarget`) |
-| REQ-XFER-3 | `pbx/requirements_transfer_test.go` (`TestREQ_XFER_CompleteTransferBridgesHeldParty`) | `transfer_integration_test.go` (`TestREQ_XFER_AttendedTransferBridges`) |
+| REQ-XFER-2 | `pbx/requirements_transfer_test.go` (`TestREQ_XFER_TargetChecks`) | `transfer_integration_test.go` (`TestREQ_XFER_BlindTransferBridgesTarget`), `handoff_integration_test.go` (`TestREQ_XFER_BlindRefer*`), `hangup_transfer_integration_test.go` (`TestREQ_XFER_HangupWhileTargetRings`, `TestREQ_XFER_OnHook*`) |
+| REQ-XFER-3 | `pbx/requirements_transfer_test.go` (`TestREQ_XFER_AttendedTransferArmsReady`, `TestREQ_XFER_ReplacesCallID`) | `transfer_integration_test.go` (`TestREQ_XFER_AttendedTransferBridges`), `handoff_integration_test.go` (`TestREQ_XFER_StarCodeTransfer*`), `hangup_transfer_integration_test.go` (`TestREQ_XFER_AttendedReferWithReplaces`) |
 | REQ-CONF-PIN-1 | `requirements_prompt_dtmf_test.go`, `conference/requirements_pin_test.go` | `conference_integration_test.go` (`TestREQ_CONF_PINThenSoloMOH`) |
 | REQ-CONF-PIN-2 | `conference/requirements_pin_test.go` (`TestREQ_CONF_PIN_MaxAttempts`) | `conference_integration_test.go` (`TestREQ_CONF_WrongPINNotAdmitted`) |
-| REQ-CONF-1..4 | `conference/reconcile_requirements_test.go`, `requirements_order_test.go`, `requirements_prepare_conference_test.go` | `conference_integration_test.go` (`TestREQ_CONF_PINThenSoloMOH`, `TestREQ_CONF_TwoParticipantsMixerAudio`, `TestREQ_CONF_DropToOneRestartsMOH`) |
+| REQ-CONF-1..4 | `conference/reconcile_requirements_test.go`, `requirements_order_test.go`, `requirements_prepare_conference_test.go` | `conference_integration_test.go` (`TestREQ_CONF_PINThenSoloMOH`, `TestREQ_CONF_TwoParticipantsMixerAudio`, `TestREQ_CONF_DropToOneRestartsMOH`), `services_integration_test.go` (`TestREQ_CONF_ThreePartiesHearEachOther`) |
 | REQ-CONF-5 | `conference/reconcile_requirements_test.go` (`TestREQ_CONF_TwoAdmittedHoldDoesNotStartMOH`) | `conference_integration_test.go` (`TestREQ_CONF_HoldDoesNotStartMOH`) |
 | REQ-BRIDGE-1/2/3 | `audiobridge/bridge_requirements_test.go` | — |
-| REQ-BRIDGE-5/6 | `audiobridge/requirements_codec_test.go` | `mixed_codec_integration_test.go` (`TestREQ_BRIDGE_MixedCodecCall`, `TestREQ_BRIDGE_SameCodecPassthrough`) |
+| REQ-BRIDGE-5/6 | `audiobridge/requirements_codec_test.go` | `mixed_codec_integration_test.go` (`TestREQ_BRIDGE_MixedCodecCall`, `TestREQ_BRIDGE_SameCodecPassthrough`), `codec_integration_test.go` (`TestREQ_BRIDGE_EveryCodecToG711`) |
 | REQ-AUDIO-LATENCY | `audiobridge/bridge_requirements_test.go`, `audiobridge/requirements_codec_test.go` | `mixed_codec_integration_test.go` (bridge liveness under transcoding/passthrough) |
-| REQ-PBX-1 | `registrar/*_test.go` | `sip_integration_test.go` (`TestSIPRegisterExtension`) |
+| REQ-PBX-1 | `registrar/*_test.go` | `sip_integration_test.go` (`TestSIPRegisterExtension`), `process_integration_test.go` (registrations survive a restart) |
 | REQ-PBX-2 | `manager_test.go` | `call_flows_integration_test.go` (`TestREQ_PBX_MaxCallsBusy`) |
-| REQ-PBX-3 | `pbx/features_test.go` | `features_integration_test.go` (`TestREQ_PBX_DNDBlocksInboundDial`) |
-| REQ-PBX-4 | package tests | `*_integration_test.go` |
+| REQ-PBX-3 | `pbx/features_test.go` | `features_integration_test.go` (`TestREQ_PBX_DNDBlocksInboundDial`), `handoff_integration_test.go` (`TestREQ_PBX_ParkAndRetrieveByThirdParty`, `TestREQ_PBX_ParkedPartyHangupFreesSlot`), `services_integration_test.go` (`TestREQ_PBX_CallReturnAfterMissedCall`), `more_services_integration_test.go` (`TestREQ_PBX_ParkSlotOccupied`) |
+| REQ-PBX-4 | package tests | `services_integration_test.go` (paging, trunks), `more_services_integration_test.go` (hunt no-answer, presence), `handoff_integration_test.go` (`TestREQ_PBX_HuntGroupCallHasLastingAudio`), `video_integration_test.go`, `message_integration_test.go` |
 | REQ-PBX-5 | requirement suites above | integration suites above |
+
+REQ-XFER-1 is optional (MAY). The server links the consultation call to the held call, but has no
+command of its own to join the three parties: use the phone's local conference, or a room 600–699.
+G.723 has no codec in the hub and is relayed between G.723 phones only.
 
 ## Running tests
 

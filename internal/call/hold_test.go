@@ -35,7 +35,7 @@ func negotiatedHoldSession(t *testing.T, remoteMode string) *diagomedia.MediaSes
 	if err := ms.InitWithSDP(localAudioSDP(sdp.ModeSendrecv)); err != nil {
 		t.Fatal(err)
 	}
-	if err := ms.RemoteSDP(holdRemoteSDP(remoteMode)); err != nil {
+	if err := ms.RemoteSDP(holdRemoteSDP(remoteMode), false); err != nil {
 		t.Fatalf("remote=%s RemoteSDP: %v", remoteMode, err)
 	}
 	return ms
@@ -43,7 +43,7 @@ func negotiatedHoldSession(t *testing.T, remoteMode string) *diagomedia.MediaSes
 
 func TestRemoteHoldModeZeroConnection(t *testing.T) {
 	ms := newTestMediaSession(t)
-	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeSendrecv)); err != nil {
+	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeSendrecv), false); err != nil {
 		t.Fatal(err)
 	}
 	ms.Raddr = net.UDPAddr{IP: net.IPv4zero, Port: 9}

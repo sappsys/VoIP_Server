@@ -15,14 +15,14 @@ import (
 // after 111 hangs up, 110 must be bridged to 112.
 func TestREQ_XFER_AttendedTransferBridges(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{
-		"110": "andy", "111": "andy", "112": "andy",
+		"110": "testpass", "111": "testpass", "112": "testpass",
 	}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	transferor := newHandset(t, pbx.Port, "111", "andy")
-	partyB := newHandset(t, pbx.Port, "110", "andy")
-	target := newHandset(t, pbx.Port, "112", "andy")
+	transferor := newHandset(t, pbx.Port, "111", "testpass")
+	partyB := newHandset(t, pbx.Port, "110", "testpass")
+	target := newHandset(t, pbx.Port, "112", "testpass")
 	transferor.register()
 	partyB.register()
 	target.register()
@@ -98,14 +98,14 @@ func TestREQ_XFER_AttendedTransferBridges(t *testing.T) {
 // REQ-XFER-2: blind REFER from the transferor bridges the held party to the target.
 func TestREQ_XFER_BlindTransferBridgesTarget(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{
-		"110": "andy", "111": "andy", "112": "andy",
+		"110": "testpass", "111": "testpass", "112": "testpass",
 	}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	transferor := newHandset(t, pbx.Port, "111", "andy")
-	partyB := newHandset(t, pbx.Port, "110", "andy")
-	target := newHandset(t, pbx.Port, "112", "andy")
+	transferor := newHandset(t, pbx.Port, "111", "testpass")
+	partyB := newHandset(t, pbx.Port, "110", "testpass")
+	target := newHandset(t, pbx.Port, "112", "testpass")
 	transferor.register()
 	partyB.register()
 	target.register()

@@ -14,13 +14,13 @@ import (
 
 // REQ-CALL-1: caller hears ringback (180/183) while callee rings.
 func TestREQ_CALL_RingbackWhileRinging(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy")
-	callee := newHandset(t, pbx.Port, "110", "andy")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
+	callee := newHandset(t, pbx.Port, "110", "testpass")
 	caller.register()
 	callee.register()
 
@@ -52,14 +52,14 @@ func TestREQ_CALL_RingbackWhileRinging(t *testing.T) {
 // REQ-CALL-2: dialing an unregistered/unavailable extension yields busy then hangup.
 func TestREQ_CALL_BusyThenHangupWhenUnavailable(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"110": "andy", "111": "andy"},
+		Extensions:  map[string]string{"110": "testpass", "111": "testpass"},
 		BusySeconds: 1, // keep the test fast; production default is 5
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
 	caller.register()
 	// 110 is NOT registered -> unavailable.
 
@@ -82,13 +82,13 @@ func TestREQ_CALL_BusyThenHangupWhenUnavailable(t *testing.T) {
 
 // REQ-CALL-3: answered call establishes two-way audio via the PCM bridge.
 func TestREQ_CALL_AnsweredCallHasTwoWayAudio(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy")
-	callee := newHandset(t, pbx.Port, "110", "andy")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
+	callee := newHandset(t, pbx.Port, "110", "testpass")
 	caller.register()
 	callee.register()
 
@@ -133,13 +133,13 @@ func TestREQ_CALL_AnsweredCallHasTwoWayAudio(t *testing.T) {
 
 // REQ-CALL-4: when one party hangs up, the peer is released.
 func TestREQ_CALL_HangupReleasesPeer(t *testing.T) {
-	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "andy", "111": "andy"}})
+	pbx := startPBX(t, pbxOptions{Extensions: map[string]string{"110": "testpass", "111": "testpass"}})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy")
-	callee := newHandset(t, pbx.Port, "110", "andy")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
+	callee := newHandset(t, pbx.Port, "110", "testpass")
 	caller.register()
 	callee.register()
 
@@ -173,16 +173,16 @@ func TestREQ_PBX_MaxCallsBusy(t *testing.T) {
 
 func testREQ_PBX_GlobalMaxCallsBusy(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"110": "andy", "111": "andy", "112": "andy"},
+		Extensions:  map[string]string{"110": "testpass", "111": "testpass", "112": "testpass"},
 		BusySeconds: 1,
 		MaxCalls:    1,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy")
-	callee := newHandset(t, pbx.Port, "110", "andy")
-	interloper := newHandset(t, pbx.Port, "112", "andy")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
+	callee := newHandset(t, pbx.Port, "110", "testpass")
+	interloper := newHandset(t, pbx.Port, "112", "testpass")
 	caller.register()
 	callee.register()
 	interloper.register()
@@ -239,7 +239,7 @@ func testREQ_PBX_GlobalMaxCallsBusy(t *testing.T) {
 
 func testREQ_PBX_ExtensionMaxCallsBusy(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:     map[string]string{"110": "andy", "111": "andy", "112": "andy"},
+		Extensions:     map[string]string{"110": "testpass", "111": "testpass", "112": "testpass"},
 		BusySeconds:    1,
 		MaxCalls:       50,
 		ExtMaxSimCalls: 1,
@@ -247,9 +247,9 @@ func testREQ_PBX_ExtensionMaxCallsBusy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	caller := newHandset(t, pbx.Port, "111", "andy")
-	callee := newHandset(t, pbx.Port, "110", "andy")
-	target := newHandset(t, pbx.Port, "112", "andy")
+	caller := newHandset(t, pbx.Port, "111", "testpass")
+	callee := newHandset(t, pbx.Port, "110", "testpass")
+	target := newHandset(t, pbx.Port, "112", "testpass")
 	caller.register()
 	callee.register()
 	target.register()

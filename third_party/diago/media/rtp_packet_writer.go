@@ -4,6 +4,7 @@
 package media
 
 import (
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -153,8 +154,11 @@ func (p *RTPPacketWriter) DelayTimestamp(ofsset uint32) {
 func (p *RTPPacketWriter) Write(b []byte) (int, error) {
 	p.mu.RLock()
 	n, err := p.writeSamplesUnsafe(p.writer, b, p.sampleRateTimestamp, p.nextTimestamp == p.initTimestamp, p.codec.PayloadType)
+	ticker := p.clockTicker
 	p.mu.RUnlock()
-	p.lastSampleTime = <-p.clockTicker.C
+	if ticker != nil { // VoIP_Server patch: nil after ClockDisable
+		p.lastSampleTime = <-ticker.C
+	}
 	return n, err
 }
 
@@ -165,6 +169,26 @@ func (p *RTPPacketWriter) WriteSamples(payload []byte, sampleRateTimestamp uint3
 	n, err := p.writeSamplesUnsafe(p.writer, payload, sampleRateTimestamp, marker, payloadType)
 	p.mu.RUnlock()
 	return n, err
+}
+
+func (p *RTPPacketWriter) writeComfortNoise(payload []byte, timestampOffset uint32) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.codec.SampleRate != CodecComfortNoise8000.SampleRate {
+		return 0, fmt.Errorf("comfort noise payload type 13 requires an 8000 Hz RTP clock: %d", p.codec.SampleRate)
+	}
+
+	p.nextTimestamp += timestampOffset
+	return p.writeSamplesUnsafe(p.writer, payload, 0, false, CodecComfortNoise8000.PayloadType)
+}
+
+func (p *RTPPacketWriter) resetTimestampBy(timestampOffset uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.nextTimestamp += timestampOffset
+	p.initTimestamp = p.nextTimestamp
 }
 
 func (p *RTPPacketWriter) writeSamplesUnsafe(writer RTPWriter, payload []byte, sampleRateTimestamp uint32, marker bool, payloadType uint8) (int, error) {
@@ -198,11 +222,7 @@ func (w *RTPPacketWriter) Writer() RTPWriter {
 	return w.writer
 }
 
-// UpdateRTPSession updates rtp writer from current rtp session due to REINVITE
-// It is expected that this is now new RTP Session and it is expected tha:
-// - Statistics will be reset (SSRC=0) -> Fresh Start of Quality monitoring
-// - Should not lead inacurate reporting
-// - In case CODEC change than RTP should reset stats anyway
+// UpdateRTPSession updates the RTP writer when a new RTP session is created.
 func (w *RTPPacketWriter) UpdateRTPSession(rtpSess *RTPSession) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -215,4 +235,13 @@ func (w *RTPPacketWriter) UpdateRTPSession(rtpSess *RTPSession) {
 	w.clockReset()
 	// rtpSess.writeStats.SSRC = w.SSRC
 	// rtpSess.writeStats.sampleRate = w.sampleRate
+}
+
+func (w *RTPPacketWriter) UpdateWriter(writer RTPWriter, codec Codec) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.codec = codec
+	w.writer = writer
+	w.clockReset()
 }

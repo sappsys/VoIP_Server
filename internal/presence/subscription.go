@@ -2,6 +2,7 @@ package presence
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
@@ -19,7 +20,10 @@ type Subscription struct {
 	Expires       time.Time
 	NotifyContact sip.Uri
 	NotifyDest    string
-	CSeq          uint32
+
+	cseq atomic.Uint32
+	// sending keeps NOTIFYs of one subscription in order.
+	sending sync.Mutex
 }
 
 type SubscriptionStore struct {
@@ -39,15 +43,25 @@ func subKey(callID, fromTag string) string {
 	return callID + "|" + fromTag
 }
 
+// Upsert stores sub. If it refreshes a subscription, the dialog continues: same
+// local tag, rising CSeq. Phones ignore NOTIFYs that start over.
 func (s *SubscriptionStore) Upsert(sub *Subscription) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := subKey(sub.CallID, sub.WatcherFrom)
 	if old, ok := s.byKey[key]; ok {
 		s.removeLocked(old)
+		sub.LocalToTag = old.LocalToTag
+		sub.cseq.Store(old.cseq.Load() + 1)
 	}
 	s.byKey[key] = sub
 	s.byWatched[sub.Watched] = append(s.byWatched[sub.Watched], sub)
+}
+
+func (s *SubscriptionStore) Has(callID, fromTag string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.byKey[subKey(callID, fromTag)] != nil
 }
 
 func (s *SubscriptionStore) Remove(callID, fromTag string) *Subscription {
@@ -65,7 +79,7 @@ func (s *SubscriptionStore) Remove(callID, fromTag string) *Subscription {
 
 func (s *SubscriptionStore) removeLocked(sub *Subscription) {
 	list := s.byWatched[sub.Watched]
-	out := list[:0]
+	out := make([]*Subscription, 0, len(list))
 	for _, item := range list {
 		if item != sub {
 			out = append(out, item)

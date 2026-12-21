@@ -11,7 +11,7 @@ import (
 
 func TestREQ_HOLD_LegCanSendMediaOnPhoneHold(t *testing.T) {
 	ms := newTestMediaSession(t)
-	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeRecvonly)); err != nil {
+	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeRecvonly), false); err != nil {
 		t.Fatal(err)
 	}
 	if !legCanSendMedia(ms) {
@@ -21,7 +21,7 @@ func TestREQ_HOLD_LegCanSendMediaOnPhoneHold(t *testing.T) {
 
 func TestREQ_HOLD_BridgeRequiresSendRecv(t *testing.T) {
 	ms := newTestMediaSession(t)
-	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeSendrecv)); err != nil {
+	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeSendrecv), false); err != nil {
 		t.Fatal(err)
 	}
 	if negotiatedMediaDirection(ms) != sdp.ModeSendrecv {

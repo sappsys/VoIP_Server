@@ -19,7 +19,7 @@ func TestLegCanSendMedia(t *testing.T) {
 	}
 	for _, tc := range tests {
 		ms := newTestMediaSession(t)
-		if err := ms.RemoteSDP(holdRemoteSDP(tc.remoteMode)); err != nil {
+		if err := ms.RemoteSDP(holdRemoteSDP(tc.remoteMode), false); err != nil {
 			t.Fatalf("remote=%s: %v", tc.remoteMode, err)
 		}
 		if got := legCanSendMedia(ms); got != tc.want {
@@ -35,7 +35,7 @@ func TestREQ_HOLD_PhoneHoldDialToneWithoutReinvite(t *testing.T) {
 	t.Cleanup(func() { testHolderHoldInvoked = nil })
 
 	ms := newTestMediaSession(t)
-	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeSendonly)); err != nil {
+	if err := ms.RemoteSDP(holdRemoteSDP(sdp.ModeSendonly), false); err != nil {
 		t.Fatal(err)
 	}
 	if negotiatedMediaDirection(ms) != sdp.ModeRecvonly {

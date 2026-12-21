@@ -58,7 +58,8 @@ Examples:
 EOF
 }
 
-log() { printf '>> %s\n' "$*"; }
+# stderr: resolve_binary returns a path on stdout.
+log() { printf '>> %s\n' "$*" >&2; }
 die() { printf '!! %s\n' "$*" >&2; exit 1; }
 
 require_root() {
@@ -139,15 +140,14 @@ resolve_binary() {
 	if [ "$HOST_OS" = "windows" ]; then
 		built="${built}.exe"
 	fi
-	if [ -f "$built" ]; then
+	if [ "$NO_BUILD" -eq 1 ]; then
+		[ -f "$built" ] || die "no binary at $built; run ./build.sh or pass --binary PATH"
 		echo "$built"
 		return
 	fi
-	if [ "$NO_BUILD" -eq 1 ]; then
-		die "no binary at $built; run ./build.sh or pass --binary PATH"
-	fi
+	# Always build: an existing file may be from an older version of the source.
 	log "building voip-server for ${HOST_OS}/${HOST_ARCH}"
-	( cd "$REPO_ROOT" && "./build.sh" "${HOST_OS}/${HOST_ARCH}" )
+	( cd "$REPO_ROOT" && "./build.sh" "${HOST_OS}/${HOST_ARCH}" ) >&2
 	[ -f "$built" ] || die "build failed: missing $built"
 	echo "$built"
 }
@@ -175,9 +175,11 @@ install_tree() {
 	mkdir -p "$INSTALL_DIR"/{data,extensions,phonebook,assets/moh,assets/sounds}
 
 	log "installing binary"
-	install -m 0755 "$(resolve_binary)" "$INSTALL_DIR/voip-server"
+	local src
+	src="$(resolve_binary)" # on its own line, so that a failed build stops here
+	install -m 0755 "$src" "$INSTALL_DIR/voip-server"
 
-	if [ "$fresh" -eq 1 ] || [ ! -f "$INSTALL_DIR/config.toml" ]; then
+	if [ ! -f "$INSTALL_DIR/config.toml" ]; then
 		log "installing default config.toml"
 		install -m 0640 "$REPO_ROOT/config.example.toml" "$INSTALL_DIR/config.toml"
 	else
@@ -286,7 +288,8 @@ cmd_install() {
 	if [ "$NO_START" -eq 1 ]; then
 		log "skipping start (--no-start)"
 	else
-		cmd_start
+		systemctl enable "$SERVICE_NAME" 2>/dev/null || true
+		cmd_restart # start would leave the old version running on an upgrade
 	fi
 
 	VERSION="$("$INSTALL_DIR/voip-server" -version 2>/dev/null || echo unknown)"

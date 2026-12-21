@@ -36,7 +36,14 @@ History is stored in SQLite (`extension_call_history`).
 2. Other party is on hold with MOH at your extension slot (e.g. 101).
 3. Anyone dials `*86101` to pick up that parked call.
 
-Blind transfer is also supported via the phone’s transfer key + SIP REFER.
+Blind transfer also works in two other ways:
+
+- the phone’s transfer key (SIP REFER);
+- put the call on hold, dial the target, and hang up, while it rings or after it answers. Set `transfer_on_hangup = false` under `[features]` to turn this off.
+
+If the target is busy or does not answer, a transfer by REFER or `*77` gives you the call back.
+
+A park slot holds one call. Parking on an occupied slot is refused.
 
 ### Do not disturb
 
@@ -47,11 +54,13 @@ Blind transfer is also supported via the phone’s transfer key + SIP REFER.
 
 DND state is saved in `extensions/<your-ext>.toml` (`dnd = true/false`).
 
+In a sequential hunt group the ring timeout applies to each member in turn.
+
 Hunt groups skip members who are on DND. If every member is on DND, the caller rings with no answer.
 
 ### Paging
 
-Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default mode is unicast intercom to group members.
+Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default mode is unicast intercom to group members. Multicast mode sends the audio to the group’s multicast address; the phones must be set to listen to it.
 
 ---
 
@@ -68,7 +77,7 @@ Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default 
 **Recommended**
 
 - Set PBX `external_host` in `config.toml` to the IP phones use to reach the server.
-- Open UDP 5060 (SIP) and RTP range on the firewall.
+- Open UDP 5060 (SIP) and the RTP ports on the firewall. Set the RTP ports with `rtp_port_start` / `rtp_port_end` under `[media]`; without them any free port may be used.
 - Place your own royalty-cleared `.wav` files in the MOH directory (`assets/moh` by default); they play in alphanumeric order. MOH is not bundled in the public repo — see `assets/moh/README.md`.
 
 ---
@@ -85,7 +94,12 @@ URL: `http://<server>:7030` (default `admin` / `admin`).
 | Trunks | Inbound route targets (credentials in `config.toml`) |
 | Reload | Re-read `config.toml` and extensions without restart |
 
-Change `session_secret` and default passwords before production.
+Change the default passwords before production.
+
+- `session_secret`: if it is empty or still `change-me-in-production`, the server uses a random one, and logins end at every restart. Set your own to keep them.
+- `[[web.users]]` creates web users. A password changed in the web UI stays until you change that user’s entry in `config.toml`.
+- The last admin cannot be deleted.
+- `extensions/example.toml` is a template and never becomes an extension.
 
 ---
 
@@ -93,12 +107,12 @@ Change `session_secret` and default passwords before production.
 
 Configured in `config.toml` under `[media] codecs` (preference order). Defaults include:
 
-`PCMU`, `PCMA`, `G722`, `G729`, `G723-63`, `G723-53`, `G726-32`, `G726-16`, `G726-24`, `G726-40`
+`PCMU`, `PCMA`, `G722`, `G729`, `G726-32`, `G726-16`, `G726-24`, `G726-40`, `G723-63`, `G723-53`
 
 | Symptom | Check |
 |---------|--------|
-| No audio on bridged call | Both phones must negotiate the **same** codec; no transcoding is performed |
-| Phone only offers G.729 | Ensure callee also supports G.729, or move `PCMU`/`PCMA` higher in `[media] codecs` |
+| No audio on bridged call | Codecs are transcoded, except G.723, which both phones must use. Check `external_host` and the firewall |
+| Phone only offers G.729 | Works with any codec except G.723; `G729` must be in `[media] codecs` |
 | G.723 modes | Use `G723-63` (6.3 kbps, PT 4) and `G723-53` (5.3 kbps, dynamic PT 104) |
 
 ---
@@ -113,8 +127,16 @@ Configured in `config.toml` under `[media] codecs` (preference order). Defaults 
 | Redial / return empty | At least one prior call to populate SQLite history |
 | Park retrieve fails | Slot = parker’s extension; dial `*86` + that number |
 | DND still rings phone | Confirm `*78` saved (`dnd = true` in extension TOML); reload extensions |
-| Video not working | Both extensions `video_enabled = true`; both offer H.264; `external_host` set |
+| Video not working | Both extensions `video_enabled = true`; both offer H.264; a direct call between extensions (not hunt groups or trunks) |
+| Inbound trunk calls refused | Log shows `call refused: unknown caller`: add the source address to the trunk’s `inbound_hosts` |
+| Star code or outside call refused | The phone must be registered, or answer the password challenge |
 | Star code does nothing | Verify `[features]` in `config.toml`; use Reload or restart |
+
+### Stopping and upgrading
+
+Stopping the service (SIGTERM) hangs up all calls before it exits. `deploy.sh install` and `update` restart the service, so they end calls in progress. Phones stay registered over a restart.
+
+Keepalive intervals of `0` (`options_keepalive_seconds`, `trunk_keepalive_seconds`, per-trunk `keepalive_seconds`) turn the keepalive off.
 
 ### Logs
 
@@ -125,6 +147,18 @@ Run in foreground for SIP traces:
 ```
 
 Look for `dnd updated`, `call parked`, `transfer complete`, `park retrieve failed`.
+
+Every call from an extension or trunk ends with one `call ended` line (level INFO):
+
+```
+msg="call ended" from=111 to=110 route=extension duration=20s answered=true ring=4.6s talk=15s call_id=…
+```
+
+- `route`: `extension`, `hunt`, `trunk`, `inbound-trunk`, `conference`, `paging`, a feature (`park`, `redial`, `dnd-on`, …) or `unknown` (wrong number).
+- `answered` appears only for routes that ring a phone. `false` means nobody picked up, even if the caller heard busy tone or an announcement.
+- `ring` and `talk` appear for answered calls; `status` (e.g. `403`, `486`) when the PBX refused the call with an error response.
+- Who hung up is not logged.
+- Calls from unknown addresses are refused and logged as `call refused: unknown caller` instead.
 
 ### Database
 

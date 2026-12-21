@@ -1,16 +1,19 @@
 package web
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/sappsys/VoIP_Server/internal/config"
+	"github.com/sappsys/VoIP_Server/internal/paging"
 	"github.com/sappsys/VoIP_Server/internal/pbx"
 	"github.com/sappsys/VoIP_Server/internal/store"
 	"github.com/sappsys/VoIP_Server/internal/version"
@@ -18,7 +21,7 @@ import (
 )
 
 type Server struct {
-	cfg          *config.Config
+	cfg          atomic.Pointer[config.Config] // replaced by a reload
 	cfgPath      string
 	extDir       string
 	phonebookDir string
@@ -29,16 +32,71 @@ type Server struct {
 }
 
 func New(cfg *config.Config, cfgPath, extDir, phonebookDir string, st *store.Store, pbxSrv *pbx.Server, log *slog.Logger) *Server {
-	return &Server{
-		cfg:          cfg,
+	s := &Server{
 		cfgPath:      cfgPath,
 		extDir:       extDir,
 		phonebookDir: phonebookDir,
 		store:        st,
 		pbx:          pbxSrv,
-		sessions:     auth.NewSessions(cfg.Web.SessionSecret),
+		sessions:     auth.NewSessions(sessionSecret(cfg.Web.SessionSecret, log), time.Duration(cfg.Web.SessionTTLHours)*time.Hour),
 		log:          log,
 	}
+	s.cfg.Store(cfg)
+	return s
+}
+
+// publishedSecret is in config.example.toml. Whoever knows the secret can make a
+// session cookie for any user, so it must not be used.
+const publishedSecret = "change-me-in-production"
+
+func sessionSecret(configured string, log *slog.Logger) string {
+	if configured != "" && configured != publishedSecret {
+		return configured
+	}
+	if log != nil {
+		log.Warn("web.session_secret is not set; logins end when the server restarts")
+	}
+	return rand.Text()
+}
+
+func (s *Server) config() *config.Config { return s.cfg.Load() }
+
+// reload makes the PBX use the files on disk. Nothing changes if one is invalid.
+func (s *Server) reload() error {
+	cfg, err := config.LoadConfig(s.cfgPath)
+	if err != nil {
+		return err
+	}
+	exts, err := config.LoadExtensions(s.extDir, cfg.Limits.MaxCallsPerExtension)
+	if err != nil {
+		return err
+	}
+	s.cfg.Store(cfg)
+	if s.pbx != nil {
+		s.pbx.ReloadConfig(cfg)
+		s.pbx.ReloadExtensions(exts)
+	}
+	return nil
+}
+
+func (s *Server) reloadExtensions() error {
+	exts, err := s.loadExtensions()
+	if err == nil && s.pbx != nil {
+		s.pbx.ReloadExtensions(exts)
+	}
+	return err
+}
+
+// saved finishes a form: back to the list, or the reason why it was not saved.
+func (s *Server) saved(w http.ResponseWriter, r *http.Request, err error, next string) {
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("web change failed", "path", r.URL.Path, "error", err)
+		}
+		http.Error(w, "Not saved: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	redirectTo(w, r, next)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -81,7 +139,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.sessions.Username(r) == "" {
+		if s.currentUser(r) == nil { // also ends the session of a deleted user
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
@@ -89,7 +147,19 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-const htmxScript = `<script src="https://unpkg.com/htmx.org@1.9.12"></script>`
+// statusScript refreshes the status page. It has no external parts: a PBX often has
+// no internet access.
+const statusScript = `<script>
+document.addEventListener("DOMContentLoaded", function () {
+  var live = document.getElementById("status-live");
+  setInterval(function () {
+    fetch(live.dataset.src).then(function (res) {
+      if (res.redirected) { location.reload(); return null; }
+      return res.ok ? res.text() : null;
+    }).then(function (html) { if (html !== null) { live.innerHTML = html; } }).catch(function () {});
+  }, 5000);
+});
+</script>`
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, content string) {
 	s.renderWithHead(w, r, content, "")
@@ -109,7 +179,7 @@ func (s *Server) renderWithHead(w http.ResponseWriter, r *http.Request, content,
 }
 
 func (s *Server) loadExtensions() (map[string]*config.Extension, error) {
-	return config.LoadExtensions(s.extDir, s.cfg.Limits.MaxCallsPerExtension)
+	return config.LoadExtensions(s.extDir, s.config().Limits.MaxCallsPerExtension)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +218,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		panel("", statGrid(
 			statCard("Extensions configured", fmt.Sprintf("%d", len(exts)))+
 				statCard("Registered", fmt.Sprintf("%d", len(reg)))+
-				statCard("SIP listen", fmt.Sprintf("%s:%d", html.EscapeString(s.cfg.Server.BindHost), s.cfg.Server.BindPort))+
+				statCard("SIP listen", fmt.Sprintf("%s:%d", html.EscapeString(s.config().Server.BindHost), s.config().Server.BindPort))+
 				statCard("Version", html.EscapeString(version.Version)),
 		)) +
 		adminOnly(admin, panel("Reload configuration", formPost("/reload", formActions(`<button type="submit">Reload config</button>`))))
@@ -159,16 +229,7 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
 	}
-	cfg, err := config.LoadConfig(s.cfgPath)
-	if err == nil {
-		s.cfg = cfg
-		if s.pbx != nil {
-			s.pbx.ReloadConfig(cfg)
-			exts, _ := s.loadExtensions()
-			s.pbx.ReloadExtensions(exts)
-		}
-	}
-	redirectTo(w, r, "/")
+	s.saved(w, r, s.reload(), "/")
 }
 
 func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
@@ -226,6 +287,7 @@ func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 				field("Max simultaneous calls", fmt.Sprintf(`<input name="max_simultaneous_calls" placeholder="%d"%s>`, config.DefaultMaxCallsPerExtension, valAttr(maxCalls)))+
 				checkField("Enabled", fmt.Sprintf(`<input type="checkbox" name="enabled" value="1"%s>`, checkedAttr(enabled)))+
 				checkField("Call waiting", fmt.Sprintf(`<input type="checkbox" name="call_waiting" value="1"%s>`, checkedAttr(cw)))+
+				checkField("Video", fmt.Sprintf(`<input type="checkbox" name="video_enabled" value="1"%s>`, checkedAttr(editing != nil && editing.VideoEnabled)))+
 				editFormActions(editing != nil, "/extensions",
 					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" extension"))),
 		)))
@@ -236,7 +298,7 @@ func (s *Server) handleExtensionSave(w http.ResponseWriter, r *http.Request) {
 	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
 	}
-	max := s.cfg.Limits.MaxCallsPerExtension
+	max := s.config().Limits.MaxCallsPerExtension
 	fmt.Sscan(r.FormValue("max_simultaneous_calls"), &max)
 	if max <= 0 {
 		max = config.DefaultMaxCallsPerExtension
@@ -247,6 +309,7 @@ func (s *Server) handleExtensionSave(w http.ResponseWriter, r *http.Request) {
 		Password:             r.FormValue("password"),
 		Enabled:              r.FormValue("enabled") == "1",
 		CallWaiting:          r.FormValue("call_waiting") == "1",
+		VideoEnabled:         r.FormValue("video_enabled") == "1",
 		MaxSimultaneousCalls: max,
 	}
 	if ext.Extension == "" {
@@ -256,46 +319,41 @@ func (s *Server) handleExtensionSave(w http.ResponseWriter, r *http.Request) {
 	if ext.DisplayName == "" {
 		ext.DisplayName = ext.Extension
 	}
-	if existing, _ := s.loadExtensions(); existing != nil {
-		if old, ok := existing[ext.Extension]; ok {
-			ext.DND = old.DND
-			ext.VideoEnabled = old.VideoEnabled
-			ext.Voicemail = old.Voicemail
-			if ext.Password == "" {
-				ext.Password = old.Password
-			}
+	existing, err := s.loadExtensions()
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	if old, ok := existing[ext.Extension]; ok {
+		ext.DND = old.DND
+		ext.Voicemail = old.Voicemail
+		if ext.Password == "" {
+			ext.Password = old.Password
 		}
+	} else if max := s.config().Limits.MaxExtensions; max > 0 && len(existing) >= max {
+		s.saved(w, r, fmt.Errorf("limits.max_extensions (%d) reached", max), "")
+		return
 	}
 	if ext.Password == "" {
 		http.Error(w, "password required", 400)
 		return
 	}
-	_ = os.MkdirAll(s.extDir, 0o755)
-	path := filepath.Join(s.extDir, ext.Extension+".toml")
-	f, err := os.Create(path)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
+	if err := config.SaveExtension(s.extDir, ext); err != nil {
+		s.saved(w, r, err, "")
 		return
 	}
-	_ = toml.NewEncoder(f).Encode(ext)
-	f.Close()
-	exts, _ := s.loadExtensions()
-	if s.pbx != nil {
-		s.pbx.ReloadExtensions(exts)
-	}
-	redirectTo(w, r, "/extensions")
+	s.saved(w, r, s.reloadExtensions(), "/extensions")
 }
 
 func (s *Server) handleExtensionDelete(w http.ResponseWriter, r *http.Request) {
 	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
 	}
-	_ = os.Remove(filepath.Join(s.extDir, r.FormValue("extension")+".toml"))
-	exts, _ := s.loadExtensions()
-	if s.pbx != nil {
-		s.pbx.ReloadExtensions(exts)
+	if err := config.DeleteExtensionFile(s.extDir, r.FormValue("extension")); err != nil {
+		s.saved(w, r, err, "")
+		return
 	}
-	redirectTo(w, r, "/extensions")
+	s.saved(w, r, s.reloadExtensions(), "/extensions")
 }
 
 func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
@@ -375,17 +433,23 @@ func (s *Server) handleHuntSave(w http.ResponseWriter, r *http.Request) {
 	strategy := r.FormValue("strategy")
 	members := splitCSV(r.FormValue("members"))
 	id := formID(r)
+	if err := inRange("hunt group", number, 500, 599); err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	var err error
 	if id > 0 {
-		_ = s.store.UpdateHuntGroup(id, name, number, strategy, timeout)
-		_ = s.store.SetHuntMembers(id, members)
-	} else {
-		_ = s.store.CreateHuntGroup(name, number, strategy, timeout)
-		g, _ := s.store.GetHuntGroupByNumber(number)
-		if g != nil {
-			_ = s.store.SetHuntMembers(g.ID, members)
+		err = s.store.UpdateHuntGroup(id, name, number, strategy, timeout)
+	} else if err = s.store.CreateHuntGroup(name, number, strategy, timeout); err == nil {
+		var g *store.HuntGroup
+		if g, err = s.store.GetHuntGroupByNumber(number); g != nil {
+			id = g.ID
 		}
 	}
-	redirectTo(w, r, "/hunt")
+	if err == nil {
+		err = s.store.SetHuntMembers(id, members)
+	}
+	s.saved(w, r, err, "/hunt")
 }
 
 func (s *Server) handleHuntDelete(w http.ResponseWriter, r *http.Request) {
@@ -401,8 +465,7 @@ func (s *Server) handleHuntDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_ = s.store.DeleteHuntGroup(id)
-	redirectTo(w, r, "/hunt")
+	s.saved(w, r, s.store.DeleteHuntGroup(id), "/hunt")
 }
 
 func (s *Server) handleConferences(w http.ResponseWriter, r *http.Request) {
@@ -435,15 +498,13 @@ func (s *Server) handleConferences(w http.ResponseWriter, r *http.Request) {
 	numberVal := ""
 	nameVal := ""
 	maxVal := "16"
-	pinRequired := ` required`
-	pinPlaceholder := "PIN"
+	pinPlaceholder := "Leave blank for a room without PIN"
 	hiddenID := ""
 	if editing != nil {
 		numberAttrs = ` readonly`
 		numberVal = editing.Number
 		nameVal = editing.Name
 		maxVal = fmt.Sprintf("%d", editing.MaxParticipants)
-		pinRequired = ""
 		pinPlaceholder = "Leave blank to keep current PIN"
 		hiddenID = hiddenField("id", fmt.Sprintf("%d", editing.ID))
 	}
@@ -454,7 +515,7 @@ func (s *Server) handleConferences(w http.ResponseWriter, r *http.Request) {
 			hiddenID+
 				field("Number", fmt.Sprintf(`<input name="number" placeholder="600" required%s%s>`, valAttr(numberVal), numberAttrs))+
 				field("Name", fmt.Sprintf(`<input name="name" placeholder="Room"%s>`, valAttr(nameVal)))+
-				field("PIN", fmt.Sprintf(`<input name="pin" placeholder="%s"%s>`, html.EscapeString(pinPlaceholder), pinRequired))+
+				field("PIN", fmt.Sprintf(`<input name="pin" inputmode="numeric" placeholder="%s">`, html.EscapeString(pinPlaceholder)))+
 				field("Max participants", fmt.Sprintf(`<input name="max_participants" placeholder="16"%s>`, valAttr(maxVal)))+
 				editFormActions(editing != nil, "/conferences",
 					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil)+" room"))),
@@ -472,16 +533,18 @@ func (s *Server) handleConferenceSave(w http.ResponseWriter, r *http.Request) {
 	number := r.FormValue("number")
 	pin := r.FormValue("pin")
 	id := formID(r)
-	if id > 0 {
-		_ = s.store.UpdateConference(id, name, number, pin, max)
-	} else {
-		if pin == "" {
-			http.Error(w, "PIN required", 400)
-			return
-		}
-		_ = s.store.CreateConference(name, number, pin, max)
+	err := inRange("conference", number, 600, 699)
+	if strings.Trim(pin, "0123456789") != "" {
+		err = errors.New("the PIN is entered on a phone: use digits only")
 	}
-	redirectTo(w, r, "/conferences")
+	switch {
+	case err != nil:
+	case id > 0:
+		err = s.store.UpdateConference(id, name, number, pin, max)
+	default:
+		err = s.store.CreateConference(name, number, pin, max)
+	}
+	s.saved(w, r, err, "/conferences")
 }
 
 func (s *Server) handleConferenceDelete(w http.ResponseWriter, r *http.Request) {
@@ -490,8 +553,7 @@ func (s *Server) handleConferenceDelete(w http.ResponseWriter, r *http.Request) 
 	}
 	var id int64
 	fmt.Sscan(r.FormValue("id"), &id)
-	_ = s.store.DeleteConference(id)
-	redirectTo(w, r, "/conferences")
+	s.saved(w, r, s.store.DeleteConference(id), "/conferences")
 }
 
 func (s *Server) handlePaging(w http.ResponseWriter, r *http.Request) {
@@ -573,17 +635,26 @@ func (s *Server) handlePagingSave(w http.ResponseWriter, r *http.Request) {
 	mcast := r.FormValue("multicast_address")
 	members := splitCSV(r.FormValue("members"))
 	id := formID(r)
+	err := inRange("paging code", code, 80, 99)
+	if err == nil && mode == "multicast" {
+		_, err = paging.ParseMulticastAddress(mcast)
+	}
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
 	if id > 0 {
-		_ = s.store.UpdatePagingGroup(id, name, code, mode, mcast, ch)
-		_ = s.store.SetPagingMembers(id, members)
-	} else {
-		_ = s.store.CreatePagingGroup(name, code, mode, mcast, ch)
-		g, _ := s.store.GetPagingByCode(code)
-		if g != nil {
-			_ = s.store.SetPagingMembers(g.ID, members)
+		err = s.store.UpdatePagingGroup(id, name, code, mode, mcast, ch)
+	} else if err = s.store.CreatePagingGroup(name, code, mode, mcast, ch); err == nil {
+		var g *store.PagingGroup
+		if g, err = s.store.GetPagingByCode(code); g != nil {
+			id = g.ID
 		}
 	}
-	redirectTo(w, r, "/paging")
+	if err == nil {
+		err = s.store.SetPagingMembers(id, members)
+	}
+	s.saved(w, r, err, "/paging")
 }
 
 func (s *Server) handlePagingDelete(w http.ResponseWriter, r *http.Request) {
@@ -592,8 +663,7 @@ func (s *Server) handlePagingDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	var id int64
 	fmt.Sscan(r.FormValue("id"), &id)
-	_ = s.store.DeletePagingGroup(id)
-	redirectTo(w, r, "/paging")
+	s.saved(w, r, s.store.DeletePagingGroup(id), "/paging")
 }
 
 func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
@@ -605,7 +675,7 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 	admin := s.isAdmin(r)
 
 	var rows string
-	for _, t := range s.cfg.EnabledTrunks() {
+	for _, t := range s.config().EnabledTrunks() {
 		rt := routeMap[t.ID]
 		if rt.RouteType == "" {
 			rt.RouteType = "all"
@@ -613,7 +683,7 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 		keepalive, _ := config.NormalizeTrunkKeepalive(t.Keepalive)
 		rows += fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%ds</td><td>%ds</td><td>%s</td><td>%s</td></tr>`,
 			t.ID, html.EscapeString(t.Name), html.EscapeString(t.Prefix), html.EscapeString(t.Server),
-			html.EscapeString(keepalive), t.KeepaliveSeconds, t.RegisterExpirySeconds,
+			html.EscapeString(keepalive), max(0, t.KeepaliveSeconds), t.RegisterExpirySeconds,
 			html.EscapeString(rt.RouteType), html.EscapeString(rt.RouteTarget))
 		if admin {
 			rows += fmt.Sprintf(`<tr class="subform-row"><td colspan="9"><form class="inline-form-row" method="post" action="/trunks/route">
@@ -629,6 +699,14 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, content)
 }
 
+// inRange checks a number against the dial plan: others could never be called.
+func inRange(what, number string, lo, hi int) error {
+	if n, err := strconv.Atoi(number); err != nil || n < lo || n > hi || strconv.Itoa(n) != number {
+		return fmt.Errorf("%s must be a number from %d to %d", what, lo, hi)
+	}
+	return nil
+}
+
 func sel(have, want string) string {
 	if have == want {
 		return "selected"
@@ -642,12 +720,16 @@ func (s *Server) handleTrunkRouteSave(w http.ResponseWriter, r *http.Request) {
 	}
 	trunkID := 0
 	fmt.Sscan(r.FormValue("trunk_id"), &trunkID)
-	_ = s.store.SaveTrunkRoute(store.TrunkRoute{
+	route := store.TrunkRoute{
 		TrunkID:     trunkID,
 		RouteType:   r.FormValue("route_type"),
-		RouteTarget: r.FormValue("route_target"),
-	})
-	redirectTo(w, r, "/trunks")
+		RouteTarget: strings.TrimSpace(r.FormValue("route_target")),
+	}
+	if route.RouteType != "all" && route.RouteTarget == "" {
+		s.saved(w, r, errors.New("enter the extension or group that gets the calls"), "")
+		return
+	}
+	s.saved(w, r, s.store.SaveTrunkRoute(route), "/trunks")
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -687,7 +769,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		hiddenID = hiddenField("id", fmt.Sprintf("%d", editing.ID))
 	}
 
-	content := pageHeader("Web users", "Users in <code>config.toml</code> are synced on startup.") +
+	content := pageHeader("Web users", "Users in <code>config.toml</code> are created at startup. A password changed here stays until the entry in the file changes.") +
 		panel("Accounts", dataTable(th("User", "Role", "Actions"), rows)) +
 		editPanel(editPanelTitle(editing != nil, "Add user", "Edit user"), formPost("/users/save",
 			hiddenID+
@@ -700,6 +782,26 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, content)
 }
 
+var errLastAdmin = errors.New("this is the last administrator")
+
+func (s *Server) lastAdmin(id int64) bool {
+	users, err := s.store.ListWebUsers()
+	if err != nil {
+		return true
+	}
+	is, others := false, 0
+	for _, u := range users {
+		if NormalizeRole(u.Role) == RoleAdmin {
+			if u.ID == id {
+				is = true
+			} else {
+				others++
+			}
+		}
+	}
+	return is && others == 0
+}
+
 func (s *Server) handleUserSave(w http.ResponseWriter, r *http.Request) {
 	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
@@ -709,6 +811,10 @@ func (s *Server) handleUserSave(w http.ResponseWriter, r *http.Request) {
 	password := r.FormValue("password")
 	id := formID(r)
 	if id > 0 {
+		if role != RoleAdmin && s.lastAdmin(id) {
+			s.saved(w, r, errLastAdmin, "")
+			return
+		}
 		var hash string
 		if password != "" {
 			var err error
@@ -718,7 +824,10 @@ func (s *Server) handleUserSave(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		_ = s.store.UpdateWebUser(id, username, role, hash)
+		if err := s.store.UpdateWebUser(id, username, role, hash); err != nil {
+			s.saved(w, r, err, "")
+			return
+		}
 	} else {
 		if password == "" {
 			http.Error(w, "password required", 400)
@@ -729,7 +838,10 @@ func (s *Server) handleUserSave(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		_ = s.store.UpsertWebUser(username, hash, role)
+		if err := s.store.UpsertWebUser(username, hash, role); err != nil {
+			s.saved(w, r, err, "")
+			return
+		}
 	}
 	redirectTo(w, r, "/users")
 }
@@ -740,8 +852,11 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	var id int64
 	fmt.Sscan(r.FormValue("id"), &id)
-	_ = s.store.DeleteWebUser(id)
-	redirectTo(w, r, "/users")
+	if s.lastAdmin(id) {
+		s.saved(w, r, errLastAdmin, "")
+		return
+	}
+	s.saved(w, r, s.store.DeleteWebUser(id), "/users")
 }
 
 func splitCSV(s string) []string {

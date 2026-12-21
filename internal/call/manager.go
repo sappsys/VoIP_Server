@@ -4,19 +4,19 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/emiago/diago"
 	"github.com/emiago/sipgo/sip"
 	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
+// Manager counts calls against the system-wide and per-extension limits.
 type Manager struct {
-	maxCalls int64
-	active   atomic.Int64
 	mu       sync.Mutex
+	maxCalls int
 	byID     map[string]*Session
 	extCalls map[string]int
+	onChange func(exts ...string)
 }
 
 type Session struct {
@@ -31,85 +31,137 @@ type Dialer interface {
 }
 
 func NewManager(max int) *Manager {
-	if max <= 0 {
-		max = 200
-	}
-	return &Manager{
-		maxCalls: int64(max),
+	m := &Manager{
 		byID:     make(map[string]*Session),
 		extCalls: make(map[string]int),
 	}
+	m.SetMaxCalls(max)
+	return m
 }
 
+// SetMaxCalls changes the system-wide limit; calls in progress are not affected.
+func (m *Manager) SetMaxCalls(max int) {
+	if max <= 0 {
+		max = 200
+	}
+	m.mu.Lock()
+	m.maxCalls = max
+	m.mu.Unlock()
+}
+
+// SetOnChange registers f to be told, without locks held, which extensions got
+// busier or freer.
+func (m *Manager) SetOnChange(f func(exts ...string)) {
+	m.mu.Lock()
+	m.onChange = f
+	m.mu.Unlock()
+}
+
+// TryAcquire reserves a call slot. Limits are checked and the slot is taken under
+// one lock, so simultaneous calls cannot exceed them.
 func (m *Manager) TryAcquire(id, caller, callee, callerName string, exts map[string]*config.Extension) (*Session, error) {
-	if err := m.checkExtensionLimit(caller, exts); err != nil {
+	m.mu.Lock()
+	err := m.checkExtensionLimitLocked(caller, exts)
+	if err == nil {
+		err = m.checkExtensionLimitLocked(callee, exts)
+	}
+	if err == nil && len(m.byID) >= m.maxCalls {
+		err = fmt.Errorf("call limit reached")
+	}
+	if err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
-	if err := m.checkExtensionLimit(callee, exts); err != nil {
-		return nil, err
+	s := &Session{ID: id, Caller: caller, Callee: callee, CallerName: callerName}
+	m.byID[id] = s
+	m.addLocked(caller, 1)
+	m.addLocked(callee, 1)
+	notify := m.onChange
+	m.mu.Unlock()
+	if notify != nil {
+		notify(caller, callee)
 	}
-	for {
-		cur := m.active.Load()
-		if cur >= m.maxCalls {
-			return nil, fmt.Errorf("call limit reached")
-		}
-		if m.active.CompareAndSwap(cur, cur+1) {
-			s := &Session{ID: id, Caller: caller, Callee: callee, CallerName: callerName}
-			m.mu.Lock()
-			m.byID[id] = s
-			m.extCalls[caller]++
-			m.extCalls[callee]++
-			m.mu.Unlock()
-			return s, nil
-		}
-	}
+	return s, nil
 }
 
-func (m *Manager) checkExtensionLimit(ext string, exts map[string]*config.Extension) error {
+func (m *Manager) checkExtensionLimitLocked(ext string, exts map[string]*config.Extension) error {
 	e, ok := exts[ext]
 	if !ok {
 		return nil
 	}
-	m.mu.Lock()
-	n := m.extCalls[ext]
-	m.mu.Unlock()
 	max := e.MaxSimultaneousCalls
 	if max <= 0 {
 		max = config.DefaultMaxCallsPerExtension
 	}
-	if n >= max {
-		if e.CallWaiting && n == max {
-			return nil
-		}
-		if n >= max {
-			return fmt.Errorf("extension %s busy", ext)
-		}
+	if e.CallWaiting {
+		max++
+	}
+	if m.extCalls[ext] >= max {
+		return fmt.Errorf("extension %s busy", ext)
 	}
 	return nil
 }
 
-func (m *Manager) Release(id string) {
+// ExtensionBusy reports whether ext has reached its call limit.
+func (m *Manager) ExtensionBusy(ext string, exts map[string]*config.Extension) bool {
 	m.mu.Lock()
-	if s, ok := m.byID[id]; ok {
-		delete(m.byID, id)
-		m.active.Add(-1)
-		if s.Caller != "" {
-			m.extCalls[s.Caller]--
-			if m.extCalls[s.Caller] <= 0 {
-				delete(m.extCalls, s.Caller)
-			}
-		}
-		if s.Callee != "" {
-			m.extCalls[s.Callee]--
-			if m.extCalls[s.Callee] <= 0 {
-				delete(m.extCalls, s.Callee)
-			}
-		}
-	}
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	return m.checkExtensionLimitLocked(ext, exts) != nil
 }
 
-func (m *Manager) Active() int64 { return m.active.Load() }
+func (m *Manager) addLocked(ext string, n int) {
+	if ext == "" {
+		return
+	}
+	m.extCalls[ext] += n
+	if m.extCalls[ext] <= 0 {
+		delete(m.extCalls, ext)
+	}
+}
+
+// Reassign changes the parties of a call in progress (transfer, park, hunt answer).
+func (m *Manager) Reassign(id, caller, callee string) {
+	m.mu.Lock()
+	s, ok := m.byID[id]
+	if !ok || (s.Caller == caller && s.Callee == callee) {
+		m.mu.Unlock()
+		return
+	}
+	oldCaller, oldCallee := s.Caller, s.Callee
+	m.addLocked(oldCaller, -1)
+	m.addLocked(oldCallee, -1)
+	m.addLocked(caller, 1)
+	m.addLocked(callee, 1)
+	m.byID[id] = &Session{ID: id, Caller: caller, Callee: callee, CallerName: s.CallerName}
+	notify := m.onChange
+	m.mu.Unlock()
+	if notify != nil {
+		notify(oldCaller, oldCallee, caller, callee)
+	}
+}
+
+func (m *Manager) Release(id string) {
+	m.mu.Lock()
+	s, ok := m.byID[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.byID, id)
+	m.addLocked(s.Caller, -1)
+	m.addLocked(s.Callee, -1)
+	notify := m.onChange
+	m.mu.Unlock()
+	if notify != nil {
+		notify(s.Caller, s.Callee)
+	}
+}
+
+func (m *Manager) Active() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return int64(len(m.byID))
+}
 
 // ActiveSessions returns a snapshot of in-progress call sessions.
 func (m *Manager) ActiveSessions() []Session {
@@ -145,7 +197,7 @@ func PAssertedIdentity(display, user, host string) sip.Header {
 func IntercomHeaders() []sip.Header {
 	return []sip.Header{
 		sip.NewHeader("Alert-Info", "<http://127.0.0.1>;info=alert-autoanswer"),
-		sip.NewHeader("Call-Info", "answer-after=0"),
+		sip.NewHeader("Call-Info", "<sip:127.0.0.1>;answer-after=0"),
 	}
 }
 

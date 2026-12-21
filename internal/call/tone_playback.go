@@ -2,9 +2,7 @@ package call
 
 import (
 	"context"
-	"io"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/emiago/diago"
@@ -19,70 +17,12 @@ func busyDuration(profile tones.Profile) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
-func playToneLoop(ctx context.Context, callDone context.Context, pb *diago.AudioPlayback, tone tones.Tone, log *slog.Logger) {
-	gen := tones.NewGenerator(tone)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		if callDone != nil {
-			select {
-			case <-callDone.Done():
-				return
-			default:
-			}
-		}
-		if _, err := pb.Play(gen, "audio/pcm"); err != nil && err != io.EOF {
-			if log != nil {
-				log.Debug("tone playback ended", "error", err)
-			}
-			return
-		}
-	}
-}
-
-func playToneFor(ctx context.Context, callDone context.Context, pb *diago.AudioPlayback, tone tones.Tone, duration time.Duration, log *slog.Logger) {
-	if duration <= 0 {
-		duration = 5 * time.Second
-	}
+// playToneOnSession plays a tone for the given time, or until the call or ctx
+// ends. Any codec the PBX can encode is supported.
+func playToneOnSession(ctx context.Context, sess diago.DialogSession, tone tones.Tone, duration time.Duration) {
 	playCtx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-	gen := tones.NewGenerator(tone)
-	_, _ = pb.Play(gen, "audio/pcm")
-	<-playCtx.Done()
-	_ = callDone
-}
-
-// PlayToneToServer streams a signalling tone to an inbound leg (hold dial tone only).
-func PlayToneToServer(ctx context.Context, in *diago.DialogServerSession, tone tones.Tone, log *slog.Logger) {
-	if in == nil {
-		return
-	}
-	pb, err := in.PlaybackCreate()
-	if err != nil {
-		if log != nil {
-			log.Warn("tone playback create failed", "error", err)
-		}
-		return
-	}
-	playToneLoop(ctx, in.Context(), &pb, tone, log)
-}
-
-// PlayToneToClient streams a signalling tone to an outbound leg (hold dial tone only).
-func PlayToneToClient(ctx context.Context, out *diago.DialogClientSession, tone tones.Tone, log *slog.Logger) {
-	if out == nil {
-		return
-	}
-	pb, err := out.PlaybackCreate()
-	if err != nil {
-		if log != nil {
-			log.Warn("tone playback create failed", "error", err)
-		}
-		return
-	}
-	playToneLoop(ctx, out.Context(), &pb, tone, log)
+	runPCMCodecToneLoop(playCtx, dialogContext(sess), sess, tone, nil, nil)
 }
 
 // ensureEarlyMedia opens an early-media session so ringback can be sent before 200 OK.
@@ -90,7 +30,7 @@ func ensureEarlyMedia(in *diago.DialogServerSession, log *slog.Logger) {
 	if in == nil || in.MediaSession() != nil {
 		return
 	}
-	if err := in.ProgressMedia(); err != nil && log != nil {
+	if _, err := in.ProgressMedia(diago.ProgressMediaOptions{Codecs: prepareServerAnswer(in, diago.AnswerOptions{}).Codecs}); err != nil && log != nil {
 		log.Debug("early media for ringback", "error", err)
 	}
 	EnsureSessionDTMFCodec(in)
@@ -104,36 +44,14 @@ func StartRingback(ctx context.Context, in *diago.DialogServerSession, profile t
 	}
 	ensureEarlyMedia(in, log)
 	ringCtx, cancel := context.WithCancel(ctx)
-
-	var pbRef *diago.AudioPlaybackControl
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	wg.Add(1)
-
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		pb, err := in.PlaybackControlCreate()
-		if err != nil {
-			if log != nil {
-				log.Debug("ringback playback create failed", "error", err)
-			}
-			return
-		}
-		mu.Lock()
-		pbRef = &pb
-		mu.Unlock()
-		playToneControlled(ringCtx, in.Context(), &pb, profile.Ring, log, nil)
+		defer close(done)
+		runPCMCodecToneLoop(ringCtx, in.Context(), in, profile.Ring, log, nil)
 	}()
-
 	return func() {
 		cancel()
-		mu.Lock()
-		pb := pbRef
-		mu.Unlock()
-		if pb != nil {
-			pb.Stop()
-		}
-		wg.Wait()
+		<-done
 	}
 }
 
@@ -147,16 +65,11 @@ func PlayBusyThenHangup(ctx context.Context, in *diago.DialogServerSession, prof
 		if log != nil {
 			log.Debug("busy tone answer failed", "error", err)
 		}
-		in.Hangup(ctx)
+		endLeg(in, log)
 		return
 	}
-	pb, err := in.PlaybackCreate()
-	if err != nil {
-		in.Hangup(ctx)
-		return
-	}
-	playToneFor(ctx, in.Context(), &pb, profile.Busy, busyDuration(profile), log)
-	in.Hangup(ctx)
+	playToneOnSession(ctx, in, profile.Busy, busyDuration(profile))
+	endLeg(in, log)
 }
 
 // AnswerAndPlayBusy answers, plays the regional busy tone, then hangs up.

@@ -1,6 +1,6 @@
 # VoIP PBX Server
 
-**Version: v0.2.0beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
+**Version: v0.2.1beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Go SIP PBX using [sipgo](https://github.com/emiago/sipgo) and [diago](https://github.com/emiago/diago).
 
@@ -16,15 +16,15 @@ Repository: [sappsys/VoIP_Server](https://github.com/sappsys/VoIP_Server)
 - Web admin backup/restore — download or upload a `.tar.gz` of `config.toml`, extensions, and SQLite DB
 - Call waiting and per-extension simultaneous call limits
 - Hunt groups 500–599 (simultaneous / sequential) — web UI + SQLite
-- Conferences 600–699 with PIN IVR and `BridgeMix` — web UI + SQLite
+- Conferences 600–699 with PIN IVR (PIN optional) and audio mixing — web UI + SQLite
 - SIP trunks in `config.toml` (prefix 90–99 outbound); inbound routing via web UI
 - Paging `*80`–`*99` — unicast intercom (default) or multicast per group
-- Hold with music-on-hold (WAV loop), blind transfer (SIP REFER), attended transfer
-- H.264 video passthrough when `video_enabled` on extensions (requires `external_host`)
+- Hold with music-on-hold (WAV loop), blind transfer (SIP REFER, or hang up after dialling the target), attended transfer
+- H.264 video passthrough between two extensions that both have `video_enabled`
 - Configurable star codes — redial, call return, transfer, park, DND (see below)
 - Remote phonebook (Yealink/Grandstream XML) — web UI to manage, served at `/phonebook/directory.xml`
 - **Status page** — live extensions, active calls, call audit log (internal + trunk in/out), auto-refreshes every 5s
-- HTMX web admin (default login `admin` / `admin`)
+- Web admin (default login `admin` / `admin`)
 
 See [OPERATIONS.md](OPERATIONS.md) for star codes, Yealink setup, and troubleshooting.
 
@@ -92,6 +92,9 @@ dnd_activate = "*78"
 dnd_deactivate = "*79"
 ```
 
+`transfer_on_hangup` (default `true`): hanging up after dialling the target, with the
+other call on hold, transfers the held party. Set it to `false` to end the held call instead.
+
 Values may be written with or without `*`. Codes must be unique. Reload via web UI or restart after changes.
 
 ### Extension fields (`extensions/<ext>.toml`)
@@ -104,7 +107,7 @@ Values may be written with or without `*`. Codes must be unique. Reload via web 
 | `enabled` | Allow registration and calls (default true) |
 | `call_waiting` | Allow one extra call when at `max_simultaneous_calls` |
 | `max_simultaneous_calls` | Per-extension active call limit (default from `[limits] max_calls_per_extension`, 5) |
-| `video_enabled` | Offer H.264 video passthrough on calls |
+| `video_enabled` | Allow video on calls with another extension that also has it |
 | `voicemail` | Reserved for future use |
 | `dnd` | Do not disturb (usually toggled via `*78` / `*79`) |
 
@@ -112,7 +115,16 @@ Values may be written with or without `*`. Codes must be unique. Reload via web 
 
 Outbound: prefix `90`–`99` in `config.toml` `[[trunks]]`. Inbound routing: web UI → Trunks page → SQLite.
 
-Set `external_host` in `config.toml` to your PBX LAN/WAN IP for correct SDP (required for video and some phones).
+Calls count as trunk calls when they come from the trunk's `server`, or from a host, address or
+network listed in its `inbound_hosts` (for providers that send calls from other addresses).
+
+Set `external_host` in `config.toml` to your PBX LAN/WAN IP for correct SDP (needed on hosts with several addresses, behind NAT, and by some phones).
+
+### Who may call
+
+- Callers that are neither an extension nor a trunk are refused (403).
+- Star codes, paging and trunk calls need a request from the extension's registered address, or its password.
+- Trunk callers cannot use star codes, paging or outbound trunks.
 
 ### Voice codecs
 
@@ -122,14 +134,16 @@ The PBX advertises these codecs in SDP (configurable via `[media] codecs` in `co
 |-------|-----------|--------|
 | G.711 μ-law | `PCMU` | Fully supported |
 | G.711 A-law | `PCMA` | Fully supported |
-| G.722 | `G722` | Wideband; both legs must agree |
-| G.729 / G.729A | `G729` | Both legs must agree |
-| G.723 6.3 kbps | `G723-63` | Payload type 4 |
-| G.723 5.3 kbps | `G723-53` | Dynamic payload type 104 |
+| G.722 | `G722` | Wideband between two G.722 phones; 8 kHz when transcoded |
+| G.729 / G.729A | `G729` | Transcoded when needed |
+| G.723 6.3 kbps | `G723-63` | Payload type 4; passthrough only, both phones must use it |
+| G.723 5.3 kbps | `G723-53` | Dynamic payload type 104; passthrough only |
 | G.726 32 kbps | `G726-32` | Payload type 2 (RFC 3551) |
 | G.726 16/24/40 kbps | `G726-16` / `G726-24` / `G726-40` | Dynamic payload types |
 
-Calls are bridged by relaying RTP between legs. **Both parties must negotiate the same codec** — there is no transcoding. G.711 (PCMU/PCMA) is listed first by default for maximum compatibility. DTMF (`telephone-event`) is added automatically unless already configured.
+Two phones with the same codec are connected without transcoding; different codecs are transcoded. **G.723 is the exception**: there is no G.723 codec, so it only works between two phones that both use it, and not with hold music, tones, prompts or conferences. G.711 (PCMU/PCMA) is listed first by default for maximum compatibility. DTMF (`telephone-event`) is added automatically unless already configured.
+
+By default the system picks the RTP ports. Set `rtp_port_start` and `rtp_port_end` under `[media]` to open a fixed range on a firewall; an audio call uses 4 ports, a video call 8. Changes need a restart.
 
 ## Status page
 
@@ -181,6 +195,7 @@ assets/              MOH audio
 go test ./...
 go test ./... -cover
 go test -tags=integration ./test/integration/...
+(cd third_party/diago && go test ./...)     # the vendored, patched SIP media library
 ./build.sh
 ```
 
@@ -209,7 +224,7 @@ points at the binary for the current host.
 | 1 | Unit: router, config, store, call, media | `internal/*/*_test.go` |
 | 2 | PBX handlers with mock dialer / ring hooks | `internal/pbx/*_test.go` |
 | 3 | Hunt, conference, registrar, trunk, web auth | respective `internal/*/_test.go` |
-| 4 | Live SIP (REGISTER, OPTIONS) | `test/integration/` (`-tags=integration`) |
+| 4 | Simulated phones over loopback: calls, hold, transfer, conferences, video, trunks | `test/integration/` (`-tags=integration`) |
 
 ## systemd
 

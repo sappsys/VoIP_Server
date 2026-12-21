@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	diaudio "github.com/emiago/diago/audio"
 	diagomedia "github.com/emiago/diago/media"
@@ -15,8 +17,8 @@ import (
 
 // wavPCMInfo describes decoded PCM from a WAV file header.
 type wavPCMInfo struct {
-	sampleRate   int
-	numChannels  int
+	sampleRate    int
+	numChannels   int
 	bitsPerSample int
 }
 
@@ -189,4 +191,57 @@ func openWavPlaybackReader(path string, codec diagomedia.Codec) (io.Reader, stri
 		return nil, "", err
 	}
 	return bytes.NewReader(pcm), "audio/pcm", nil
+}
+
+// audioCache keeps decoded prompts and hold music: the same few files are played
+// to every caller, and decoding an MP3 takes long enough to be heard as a delay.
+var audioCache struct {
+	sync.Mutex
+	clips map[string]cachedClip
+}
+
+type cachedClip struct {
+	modTime time.Time
+	size    int64
+	samples []int16
+}
+
+const audioCacheMax = 64
+
+// loadAudio8k decodes a WAV or MP3 file to 8 kHz mono PCM. The result is shared
+// and must not be modified.
+func loadAudio8k(path string) ([]int16, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	audioCache.Lock()
+	c, ok := audioCache.clips[path]
+	audioCache.Unlock()
+	if ok && c.modTime.Equal(st.ModTime()) && c.size == st.Size() {
+		return c.samples, nil
+	}
+
+	load := loadWavPCMForCodec
+	if isMP3Path(path) {
+		load = loadMP3PCMForCodec
+	}
+	pcm, err := load(path, diagomedia.CodecAudioUlaw)
+	if err != nil {
+		return nil, err
+	}
+	samples, err := pcmBytesToInt16(pcm)
+	if err != nil {
+		return nil, err
+	}
+	if len(samples) == 0 {
+		return nil, fmt.Errorf("%s contains no audio", path)
+	}
+	audioCache.Lock()
+	defer audioCache.Unlock()
+	if audioCache.clips == nil || len(audioCache.clips) >= audioCacheMax {
+		audioCache.clips = make(map[string]cachedClip)
+	}
+	audioCache.clips[path] = cachedClip{st.ModTime(), st.Size(), samples}
+	return samples, nil
 }

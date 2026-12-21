@@ -9,17 +9,20 @@ import (
 	"time"
 
 	"github.com/emiago/diago"
-	"github.com/emiago/diago/media/sdp"
 	diagomedia "github.com/emiago/diago/media"
+	"github.com/emiago/diago/media/sdp"
 	"github.com/sappsys/VoIP_Server/internal/media/audiobridge"
 	"github.com/sappsys/VoIP_Server/internal/media/tones"
 )
 
 const (
-	holdSilentReleaseAfter      = 3 * time.Second
-	holdMOHAudibleBytes         = int64(320)
-	reassertSettleDelay         = 400 * time.Millisecond
-	holdEnterReleaseMinDuration = 2 * time.Second // sendrecv during enter after this → phone release, not SDP churn
+	holdSilentReleaseAfter = 3 * time.Second
+	holdMOHAudibleBytes    = int64(320)
+	reassertSettleDelay    = 400 * time.Millisecond
+	// A sendrecv this long after the hold is somebody pressing resume. Earlier it is
+	// SDP churn of the phone, which nobody could have typed. If a real release were
+	// ignored, the call would stay silent: the phone does not repeat it.
+	holdEnterReleaseMinDuration = 300 * time.Millisecond
 	holdEnterInboundRTPWait     = 500 * time.Millisecond
 	phoneHoldDialToneSettle     = 500 * time.Millisecond // let the phone hold 200 OK finish before RTP
 )
@@ -42,7 +45,7 @@ func negotiatedMediaDirection(ms *diagomedia.MediaSession) string {
 	if mode := mediaSessionNegotiatedMode(ms); mode != "" {
 		return mode
 	}
-	local := ms.LocalSDP()
+	local := ms.LocalSDP(true)
 	if len(local) == 0 {
 		return ms.Mode
 	}
@@ -283,14 +286,40 @@ func (h *holdController) holderStillOnHold(holderIsCaller bool) bool {
 }
 
 type holdController struct {
+	bindMu  sync.Mutex
 	b       *BridgePair
 	ctx     context.Context
 	ac      *ActiveCall
 	mohDir  string
-	in      *diago.DialogServerSession
-	out     *diago.DialogClientSession
+	in      Leg // caller side
+	out     Leg // callee side
 	log     *slog.Logger
 	toneSet tones.Profile
+}
+
+// setContext sets the lifetime of hold media. It is called before the bridge is
+// marked ready, and hold handling does nothing until then.
+func (h *holdController) setContext(ctx context.Context) {
+	h.ac.holdMu.Lock()
+	h.ctx = ctx
+	h.ac.holdMu.Unlock()
+}
+
+// bind attaches a controller that was created before the callee answered.
+func (h *holdController) bind(ac *ActiveCall, out Leg) {
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
+	h.ac = ac
+	h.out = out
+}
+
+func (h *holdController) bound() bool {
+	if h == nil {
+		return false
+	}
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
+	return h.ac != nil
 }
 
 func (h *holdController) profile() tones.Profile {
@@ -300,7 +329,7 @@ func (h *holdController) profile() tones.Profile {
 	return tones.DefaultProfile()
 }
 
-func newHoldController(b *BridgePair, ctx context.Context, ac *ActiveCall, mohDir string, in *diago.DialogServerSession, out *diago.DialogClientSession) *holdController {
+func newHoldController(b *BridgePair, ctx context.Context, ac *ActiveCall, mohDir string, in, out Leg) *holdController {
 	log := b.Log
 	toneSet := b.TonesProfile()
 	return &holdController{b: b, ctx: ctx, ac: ac, mohDir: mohDir, in: in, out: out, log: log, toneSet: toneSet}
@@ -421,10 +450,11 @@ func (h *holdController) startHeldPartyMOH(player *holdPlayer, heldOnOut bool) b
 		callDone = dialogContext(h.in)
 		create = mohPlaybackCreate(h.in)
 	}
+	h.ac.holdMu.Lock()
 	if h.ac.holdMediaRoot == nil {
+		h.ac.holdMu.Unlock()
 		return false
 	}
-	h.ac.holdMu.Lock()
 	if h.ac.mohCancel != nil {
 		h.ac.mohCancel()
 	}
@@ -602,10 +632,10 @@ func (h *holdController) ensureBridgeAfterHoldAbort() {
 	ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
 	defer cancel()
 
-	h.unholdServerLegIfNeeded(ctx, h.in)
-	h.unholdClientLegIfNeeded(ctx, h.out)
-	resetServerLeg(h.in)
-	resetClientLeg(h.out)
+	h.unholdLegIfNeeded(ctx, h.in, "caller")
+	h.unholdLegIfNeeded(ctx, h.out, "callee")
+	resetLeg(h.in)
+	resetLeg(h.out)
 	resetLegRTP(h.in, h.out)
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -640,7 +670,7 @@ func (h *holdController) ensureBridgeAfterHoldAbort() {
 	if h.log != nil {
 		h.log.Warn("bridge restore after hold entry abort timed out",
 			"caller_dir", legDirection(h.in),
-			"callee_dir", legDirectionOut(h.out))
+			"callee_dir", legDirection(h.out))
 	}
 }
 
@@ -669,7 +699,7 @@ func (h *holdController) logMediaUpdate(leg string, dm *diago.DialogMedia, holdA
 }
 
 func (h *holdController) onInboundMediaUpdate(dm *diago.DialogMedia) {
-	if h == nil || h.ac == nil {
+	if !h.bound() {
 		return
 	}
 	holdActive, holderExt := h.ac.HoldSnapshot()
@@ -726,7 +756,7 @@ func (h *holdController) onInboundMediaUpdate(dm *diago.DialogMedia) {
 }
 
 func (h *holdController) onOutboundMediaUpdate(dm *diago.DialogMedia) {
-	if h == nil || h.ac == nil {
+	if !h.bound() {
 		return
 	}
 	holdActive, holderExt := h.ac.HoldSnapshot()
@@ -960,14 +990,14 @@ func (h *holdController) setupHeldPartyMOH(
 		if h.out == nil {
 			return false
 		}
-		resetClientLeg(h.out)
+		resetLeg(h.out)
 		resetDialogLegRTP(h.out)
 	} else {
 		heldExt = h.ac.CallerExt
 		if h.in == nil {
 			return false
 		}
-		resetServerLeg(h.in)
+		resetLeg(h.in)
 		resetDialogLegRTP(h.in)
 	}
 	if !h.enableHeldPartyMOHMedia(holdMediaCtx, heldOnOut) {
@@ -1250,14 +1280,15 @@ func (h *holdController) leave() {
 	h.ac.heldPartyMS = nil
 	h.ac.holdMediaRoot = nil
 	h.ac.HolderExt = ""
+	h.ac.TransferReady = false // the holder went back to the call
 	h.ac.holdMu.Unlock()
 
 	if holderLegHeld && holderExt != "" {
 		unholdCtx, unholdCancel := context.WithTimeout(ctx, 8*time.Second)
 		if holderExt == callerExt {
-			h.unholdServerLegIfNeeded(unholdCtx, h.in)
+			h.unholdLegIfNeeded(unholdCtx, h.in, "caller")
 		} else if holderExt == calleeExt {
-			h.unholdClientLegIfNeeded(unholdCtx, h.out)
+			h.unholdLegIfNeeded(unholdCtx, h.out, "callee")
 		}
 		unholdCancel()
 	}
@@ -1269,9 +1300,9 @@ func (h *holdController) leave() {
 	if heldMOHSendonly {
 		unholdCtx, unholdCancel := context.WithTimeout(ctx, 8*time.Second)
 		if holderExt == callerExt {
-			h.unholdClientLegIfNeeded(unholdCtx, h.out)
+			h.unholdLegIfNeeded(unholdCtx, h.out, "callee")
 		} else if holderExt == calleeExt {
-			h.unholdServerLegIfNeeded(unholdCtx, h.in)
+			h.unholdLegIfNeeded(unholdCtx, h.in, "caller")
 		}
 		unholdCancel()
 	}
@@ -1293,7 +1324,7 @@ waitUnhold:
 		if h.log != nil {
 			h.log.Warn("unhold incomplete, waiting for sendrecv",
 				"caller_dir", legDirection(h.in),
-				"callee_dir", legDirectionOut(h.out))
+				"callee_dir", legDirection(h.out))
 		}
 		for i := 0; i < 40 && !h.legsReadyForBridge(); i++ {
 			select {
@@ -1307,9 +1338,9 @@ waitUnhold:
 	if !h.legsReadyForBridge() {
 		unholdCtx, unholdCancel := context.WithTimeout(ctx, 8*time.Second)
 		if holderExt == callerExt {
-			h.unholdServerLegIfNeeded(unholdCtx, h.in)
+			h.unholdLegIfNeeded(unholdCtx, h.in, "caller")
 		} else if holderExt == calleeExt {
-			h.unholdClientLegIfNeeded(unholdCtx, h.out)
+			h.unholdLegIfNeeded(unholdCtx, h.out, "callee")
 		}
 		unholdCancel()
 		for i := 0; i < 40 && !h.legsReadyForBridge(); i++ {
@@ -1321,8 +1352,8 @@ waitUnhold:
 		}
 	}
 
-	resetServerLeg(h.in)
-	resetClientLeg(h.out)
+	resetLeg(h.in)
+	resetLeg(h.out)
 	resetLegRTP(h.in, h.out)
 
 	h.restoreBridgeCodecs()
@@ -1331,7 +1362,7 @@ waitUnhold:
 		if h.log != nil {
 			h.log.Warn("unhold incomplete, skipping bridge restart",
 				"caller_dir", legDirection(h.in),
-				"callee_dir", legDirectionOut(h.out))
+				"callee_dir", legDirection(h.out))
 		}
 		return
 	}
@@ -1367,18 +1398,11 @@ waitUnhold:
 	}
 }
 
-func legDirection(in *diago.DialogServerSession) string {
-	if in == nil {
+func legDirection(l Leg) string {
+	if l == nil {
 		return ""
 	}
-	return negotiatedMediaDirection(in.MediaSession())
-}
-
-func legDirectionOut(out *diago.DialogClientSession) string {
-	if out == nil {
-		return ""
-	}
-	return negotiatedMediaDirection(out.MediaSession())
+	return negotiatedMediaDirection(l.MediaSession())
 }
 
 func (h *holdController) legsReadyForBridge() bool {
@@ -1387,44 +1411,68 @@ func (h *holdController) legsReadyForBridge() bool {
 	return inOK && outOK
 }
 
-func (h *holdController) unholdServerLegIfNeeded(ctx context.Context, in *diago.DialogServerSession) {
-	if in == nil || negotiatedMediaDirection(in.MediaSession()) == sdp.ModeSendrecv {
+func (h *holdController) unholdLegIfNeeded(ctx context.Context, l Leg, name string) {
+	if l == nil || legDirection(l) == sdp.ModeSendrecv {
 		return
 	}
-	h.unholdServerLeg(ctx, in)
-}
-
-func (h *holdController) unholdClientLegIfNeeded(ctx context.Context, out *diago.DialogClientSession) {
-	if out == nil || negotiatedMediaDirection(out.MediaSession()) == sdp.ModeSendrecv {
-		return
-	}
-	h.unholdClientLeg(ctx, out)
-}
-
-func (h *holdController) unholdServerLeg(ctx context.Context, in *diago.DialogServerSession) {
-	if in == nil {
-		return
-	}
-	if err := in.Unhold(ctx); err != nil && h.log != nil {
-		h.log.Warn("unhold caller leg failed", "error", err)
+	if err := l.Unhold(ctx); err != nil && h.log != nil {
+		h.log.Warn("unhold leg failed", "leg", name, "error", err)
 	}
 }
 
-func (h *holdController) unholdClientLeg(ctx context.Context, out *diago.DialogClientSession) {
-	if out == nil {
+// restoreAfterTransfer undoes HoldRemoteWithMOH when a transfer did not happen. If
+// the transferor's phone itself holds the call it stays on hold, and the phone
+// resumes it the usual way.
+func (ac *ActiveCall) restoreAfterTransfer() {
+	ac.setTransferReady(false)
+	ac.holdMu.Lock()
+	hc := ac.hc
+	holder := ac.In
+	if ac.HolderExt != ac.CallerExt {
+		holder = ac.Out
+	}
+	phoneHold := ac.holderPhoneHold || (holder != nil && remoteHoldMode(holder.MediaSession()))
+	active := ac.HoldActive
+	ac.holdMu.Unlock()
+	if phoneHold || !active || hc == nil {
 		return
 	}
-	if err := out.Unhold(ctx); err != nil && h.log != nil {
-		h.log.Warn("unhold callee leg failed", "error", err)
+	ac.cancelHold()
+	ac.holdMu.Lock()
+	defer ac.holdMu.Unlock()
+	if ac.bridgeStop == nil && !ac.HoldActive && !ac.holdEntering {
+		hc.recoverBridgeLocked()
 	}
 }
 
-func (b *BridgePair) startControllableBridge(in *diago.DialogServerSession, out *diago.DialogClientSession) (func() error, *audiobridge.RelayStats, error) {
+// DisarmTransfer gives the held party back if a transfer was prepared but never
+// dialled.
+func (ac *ActiveCall) DisarmTransfer() {
+	if ac.transferReady() && !ac.owner.busy() {
+		ac.restoreAfterTransfer()
+	}
+}
+
+// waitHoldSettled waits for a hold that is just being set up. Phones hold the
+// current call and dial the star code within the same second.
+func (ac *ActiveCall) waitHoldSettled(max time.Duration) {
+	deadline := time.Now().Add(max)
+	for time.Now().Before(deadline) {
+		ac.holdMu.Lock()
+		entering := ac.holdEntering
+		ac.holdMu.Unlock()
+		if !entering {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (b *BridgePair) startControllableBridge(in, out Leg) (func() error, *audiobridge.RelayStats, error) {
+	if in == nil || out == nil {
+		return nil, nil, fmt.Errorf("bridge: missing leg")
+	}
 	return b.startTranscodingBridge(in, out)
-}
-
-func (b *BridgePair) startControllableBridgeSessions(a, c diago.DialogSession) (func() error, *audiobridge.RelayStats, error) {
-	return b.startTranscodingBridge(a, c)
 }
 
 // startTranscodingBridge is the only media path for two-party calls (extension,
@@ -1439,14 +1487,14 @@ func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession) (func() er
 		return nil, nil, fmt.Errorf("bridge leg B: %w", err)
 	}
 
-	msA := a.Media().MediaSession()
-	msB := c.Media().MediaSession()
+	msA := legMedia(a).MediaSession()
+	msB := legMedia(c).MediaSession()
 	legA, okA := audiobridge.NegotiatedCodec(msA)
 	legB, okB := audiobridge.NegotiatedCodec(msB)
 	if !okA || !okB {
 		return nil, nil, fmt.Errorf("bridge: codec not negotiated")
 	}
-	if !audiobridge.CanTranscode(legA) || !audiobridge.CanTranscode(legB) {
+	if !audiobridge.CanBridge(legA, legB) {
 		return nil, nil, fmt.Errorf("bridge: transcoding unsupported for %s and %s", legA.Name, legB.Name)
 	}
 
@@ -1467,21 +1515,12 @@ func validateBridgeLegRTP(d diago.DialogSession) error {
 	if d == nil {
 		return fmt.Errorf("nil dialog")
 	}
-	m := d.Media()
+	m := legMedia(d)
 	if m == nil || m.MediaSession() == nil {
 		return fmt.Errorf("media not negotiated")
 	}
-	switch s := d.(type) {
-	case *diago.DialogServerSession:
-		if s.RTPPacketReader == nil || s.RTPPacketWriter == nil {
-			return fmt.Errorf("rtp not initialized")
-		}
-	case *diago.DialogClientSession:
-		if s.RTPPacketReader == nil || s.RTPPacketWriter == nil {
-			return fmt.Errorf("rtp not initialized")
-		}
-	default:
-		return fmt.Errorf("unsupported dialog type")
+	if m.RTPPacketReader == nil || m.RTPPacketWriter == nil {
+		return fmt.Errorf("rtp not initialized")
 	}
 	return nil
 }
@@ -1497,37 +1536,28 @@ func sessionAsLeg(d diago.DialogSession) (audiobridge.SessionLeg, bool) {
 	}
 }
 
-// HoldWatcher wires outbound re-INVITE hold detection before BridgePair.Join (hunt groups).
+// HoldWatcher receives the callee's media updates from the moment it answers, before
+// the call exists (Connect, hunt groups).
 type HoldWatcher struct {
 	Bridge *BridgePair
-	Ctx    context.Context
 	MOHDir string
 	In     *diago.DialogServerSession
 	Log    *slog.Logger
 
-	hc  *holdController
-	out *diago.DialogClientSession
+	hc *holdController
 }
 
 func (w *HoldWatcher) OutboundMediaUpdate() func(*diago.DialogMedia) {
-	if w.hc == nil {
-		w.hc = &holdController{b: w.Bridge, ctx: w.Ctx, mohDir: w.MOHDir, in: w.In, log: w.Log, toneSet: w.Bridge.TonesProfile()}
-	}
-	return func(dm *diago.DialogMedia) {
-		w.hc.onOutboundMediaUpdate(dm)
-	}
+	return w.Controller().onOutboundMediaUpdate
 }
 
 func (w *HoldWatcher) BindOut(out *diago.DialogClientSession) {
-	w.out = out
-	if w.hc != nil {
-		w.hc.out = out
-	}
+	w.Controller().out = out
 }
 
 func (w *HoldWatcher) Controller() *holdController {
 	if w.hc == nil {
-		w.hc = &holdController{b: w.Bridge, ctx: w.Ctx, mohDir: w.MOHDir, in: w.In, log: w.Log, toneSet: w.Bridge.TonesProfile()}
+		w.hc = &holdController{b: w.Bridge, ctx: context.Background(), mohDir: w.MOHDir, in: w.In, log: w.Log, toneSet: w.Bridge.TonesProfile()}
 	}
 	return w.hc
 }

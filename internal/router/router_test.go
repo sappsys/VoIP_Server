@@ -50,3 +50,16 @@ func TestRouteDialCustomCodes(t *testing.T) {
 		t.Fatalf("custom park retrieve: got %+v", r)
 	}
 }
+
+func TestKindString(t *testing.T) {
+	cases := map[Kind]string{
+		KindUnknown: "unknown", KindExtension: "extension", KindHunt: "hunt",
+		KindConference: "conference", KindTrunk: "trunk", KindCallReturn: "call-return",
+		KindParkRetrieve: "park-retrieve", KindDNDDeactivate: "dnd-off", Kind(99): "kind(99)",
+	}
+	for k, want := range cases {
+		if got := k.String(); got != want {
+			t.Errorf("Kind(%d).String() = %q, want %q", int(k), got, want)
+		}
+	}
+}

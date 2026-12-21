@@ -46,7 +46,7 @@ func (s *Server) Status() StatusReport {
 	}
 
 	var exts []ExtensionStatus
-	for id, e := range s.exts {
+	for id, e := range s.extensions() {
 		st := ExtensionStatus{
 			Extension:   id,
 			DisplayName: e.DisplayName,

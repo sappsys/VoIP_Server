@@ -63,12 +63,12 @@ func TestREQ_HOLD_SendrecvWithoutRecvonlyHoldMustNotLeave(t *testing.T) {
 	in.InitMediaSession(ms, nil, nil)
 
 	ac := &ActiveCall{
-		CallerExt:       "111",
-		HoldActive:      true,
-		HolderExt:       "111",
-		holderPhoneHold: true,
+		CallerExt:         "111",
+		HoldActive:        true,
+		HolderExt:         "111",
+		holderPhoneHold:   true,
 		holderSawRecvonly: false,
-		holdEnteredAt:   time.Now().Add(-5 * time.Second),
+		holdEnteredAt:     time.Now().Add(-5 * time.Second),
 	}
 	h := &holdController{ac: ac, in: in}
 
@@ -273,11 +273,11 @@ func TestREQ_HOLD_PhoneReleaseDuringSlowEnterAborts(t *testing.T) {
 	in.InitMediaSession(ms, nil, nil)
 
 	ac := &ActiveCall{
-		CallerExt:         "111",
-		CalleeExt:         "110",
-		holderPhoneHold:   true,
-		holderSawRecvonly: true,
-		holdEntering:      true,
+		CallerExt:          "111",
+		CalleeExt:          "110",
+		holderPhoneHold:    true,
+		holderSawRecvonly:  true,
+		holdEntering:       true,
 		holdEnterStartedAt: time.Now().Add(-3 * time.Second),
 	}
 	h := &holdController{ac: ac, in: in}

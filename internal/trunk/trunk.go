@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/emiago/diago"
 	"github.com/emiago/sipgo/sip"
@@ -22,7 +23,20 @@ type Handler struct {
 	Cfg   *config.Config
 	Log   *slog.Logger
 	cfgMu sync.RWMutex
+
+	addrMu sync.Mutex
+	addrs  map[string]resolved // trunk host -> addresses
 }
+
+type resolved struct {
+	ips []string
+	at  time.Time
+}
+
+const (
+	resolveTTL     = 5 * time.Minute
+	resolveTimeout = 2 * time.Second
+)
 
 func NewHandler(st *store.Store, reg *registrar.Registrar, cfg *config.Config, log *slog.Logger) *Handler {
 	return &Handler{Store: st, Reg: reg, Cfg: cfg, Log: log}
@@ -38,20 +52,105 @@ func parseTrunkURI(host, user string) sip.Uri {
 	return sip.Uri{User: user, Host: h, Port: port}
 }
 
-func (h *Handler) Outbound(ctx context.Context, dg call.Dialer, in *diago.DialogServerSession, prefix, rest string, opts call.ConnectOpts, mohPath string, bp *call.BridgePair) error {
-	t := h.Cfg.TrunkByPrefix(prefix)
+// target finds the trunk for a prefix and completes opts for calling through it.
+func (h *Handler) target(prefix, rest string, opts call.ConnectOpts) (sip.Uri, call.ConnectOpts, error) {
+	t := h.cfgSnapshot().TrunkByPrefix(prefix)
 	if t == nil {
-		_ = in.Respond(sip.StatusNotFound, "Trunk Not Found", nil)
-		return fmt.Errorf("trunk prefix %s", prefix)
+		return sip.Uri{}, opts, fmt.Errorf("no enabled trunk with prefix %s", prefix)
 	}
 	uri := parseTrunkURI(t.Server, rest)
+	opts.Username, opts.Password = t.Username, t.Password
+	if t.Username != "" {
+		// Providers reject calls whose From is not the account. The extension is
+		// still named in P-Asserted-Identity.
+		opts.FromUser, opts.FromHost = t.Username, uri.Host
+	}
+	opts.DialDestination = trunkServerDest(t.Server)
+	opts.DialTransport = t.Transport
+	opts.CalleeExt = prefix + rest
 	if h.Log != nil {
 		h.Log.Debug("trunk outbound", "trunk", t.Name, "prefix", prefix, "dest", uri.String(), "from", opts.CallerExt)
 	}
-	opts.Username = t.Username
-	opts.Password = t.Password
-	if bp == nil {
-		bp = &call.BridgePair{Log: h.Log}
+	return uri, opts, nil
+}
+
+// Outbound connects a caller to a number on the trunk with the given prefix.
+func (h *Handler) Outbound(ctx context.Context, dg call.Dialer, in *diago.DialogServerSession, prefix, rest string, opts call.ConnectOpts, mohPath string, bp *call.BridgePair) error {
+	uri, opts, err := h.target(prefix, rest, opts)
+	if err != nil {
+		_ = in.Respond(sip.StatusNotFound, "Trunk Not Found", nil)
+		return err
 	}
 	return bp.Connect(ctx, dg, in, uri, opts, mohPath)
+}
+
+// Dial rings a number on a trunk without a caller (transfer target).
+func (h *Handler) Dial(ctx context.Context, dg call.Dialer, prefix, rest string, opts call.ConnectOpts, onResponse func(*sip.Response) error) (*diago.DialogClientSession, error) {
+	uri, opts, err := h.target(prefix, rest, opts)
+	if err != nil {
+		return nil, err
+	}
+	return call.InviteOutLeg(ctx, dg, uri, opts, diago.InviteOptions{
+		Headers:    opts.Headers,
+		Username:   opts.Username,
+		Password:   opts.Password,
+		OnResponse: onResponse,
+	}, nil)
+}
+
+// ForSource returns the enabled trunk that sends calls from the given address.
+func (h *Handler) ForSource(ctx context.Context, source string) *config.TrunkConfig {
+	host, _, err := net.SplitHostPort(source)
+	if err != nil {
+		host = source
+	}
+	src := net.ParseIP(host)
+	if src == nil {
+		return nil
+	}
+	for _, t := range h.cfgSnapshot().EnabledTrunks() {
+		for _, from := range append([]string{parseTrunkURI(t.Server, "").Host}, t.InboundHosts...) {
+			if _, network, err := net.ParseCIDR(from); err == nil {
+				if network.Contains(src) {
+					return &t
+				}
+				continue
+			}
+			for _, ip := range h.resolve(ctx, from) {
+				if src.Equal(net.ParseIP(ip)) {
+					return &t
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (h *Handler) resolve(ctx context.Context, host string) []string {
+	if net.ParseIP(host) != nil {
+		return []string{host}
+	}
+	h.addrMu.Lock()
+	known, ok := h.addrs[host]
+	h.addrMu.Unlock()
+	if ok && time.Since(known.at) < resolveTTL {
+		return known.ips
+	}
+	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupHost(ctx, host)
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Warn("trunk server lookup failed", "host", host, "error", err)
+		}
+		ips = known.ips // the old address is the best guess
+	}
+	h.addrMu.Lock()
+	if h.addrs == nil {
+		h.addrs = make(map[string]resolved)
+	}
+	// Failures are remembered too, or every call would wait for a broken DNS.
+	h.addrs[host] = resolved{ips, time.Now()}
+	h.addrMu.Unlock()
+	return ips
 }

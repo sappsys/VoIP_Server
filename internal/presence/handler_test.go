@@ -70,10 +70,10 @@ func (f *fakeServerTx) Respond(res *sip.Response) error {
 	return nil
 }
 
-func (f *fakeServerTx) Acks() <-chan *sip.Request       { return nil }
-func (f *fakeServerTx) Done() <-chan struct{}          { return nil }
-func (f *fakeServerTx) Err() error                     { return nil }
-func (f *fakeServerTx) Terminate()                     {}
+func (f *fakeServerTx) Acks() <-chan *sip.Request          { return nil }
+func (f *fakeServerTx) Done() <-chan struct{}              { return nil }
+func (f *fakeServerTx) Err() error                         { return nil }
+func (f *fakeServerTx) Terminate()                         {}
 func (f *fakeServerTx) OnTerminate(sip.FnTxTerminate) bool { return false }
 func (f *fakeServerTx) OnCancel(sip.FnTxCancel) bool       { return false }
 

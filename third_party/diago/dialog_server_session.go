@@ -25,10 +25,7 @@ type OnReferDialogFunc func(referDialog *DialogClientSession) error
 type DialogServerSession struct {
 	*sipgo.DialogServerSession
 
-	// MediaSession *media.MediaSession
-	DialogMedia
-
-	onReferDialog OnReferDialogFunc
+	dialogCallbacks
 
 	mediaConf MediaConfig
 	closed    atomic.Uint32
@@ -42,7 +39,8 @@ func (d *DialogServerSession) Close() error {
 	if !d.closed.CompareAndSwap(0, 1) {
 		return nil
 	}
-	e1 := d.DialogMedia.Close()
+
+	e1 := d.closeCallbacks()
 	e2 := d.DialogServerSession.Close()
 	return errors.Join(e1, e2)
 }
@@ -74,10 +72,6 @@ func (d *DialogServerSession) Progress() error {
 // ProgressMedia sends 183 Session Progress and creates early media
 //
 // Experimental: Naming of API might change
-func (d *DialogServerSession) ProgressMedia() error {
-	return d.ProgressMediaOptions(ProgressMediaOptions{})
-}
-
 type ProgressMediaOptions struct {
 	// Codecs that will be used
 	Codecs []media.Codec
@@ -86,21 +80,60 @@ type ProgressMediaOptions struct {
 	RTPNAT int
 }
 
+func (d *DialogServerSession) ProgressMedia(opts ProgressMediaOptions) (*DialogMedia, error) {
+	codecs := opts.Codecs
+	rtpNAT := opts.RTPNAT
+
+	conf := d.mediaConf
+	conf.update(codecs, rtpNAT) // VoIP_Server patch: 0 keeps the configured RTPNAT
+
+	med := &DialogMedia{}
+
+	err := func() error {
+		if err := med.initMediaSessionFromConf(conf); err != nil {
+			return err
+		}
+
+		rtpSess := media.NewRTPSession(med.mediaSession)
+		if err := med.setupRTPSession(d.InviteRequest.Body(), rtpSess); err != nil {
+			return err
+		}
+
+		headers := []sip.Header{sip.NewHeader("Content-Type", "application/sdp")}
+		d.sections.setPeerSDP(d.InviteRequest.Body())
+		body := d.sections.completeSDP(rtpSess.Sess.LocalSDP(true))
+		if err := d.DialogServerSession.Respond(183, "Session Progress", body, headers...); err != nil {
+			return err
+		}
+		med.registerDialogCallbacks(&d.dialogCallbacks)
+		return rtpSess.MonitorBackground()
+	}()
+	return med, err
+}
+
 func (d *DialogServerSession) ProgressMediaOptions(opt ProgressMediaOptions) error {
 	d.updateMediaConf(opt.Codecs, opt.RTPNAT)
-	if err := d.initMediaSessionFromConf(d.mediaConf); err != nil {
+	med := &DialogMedia{}
+	if err := med.initMediaSessionFromConf(d.mediaConf); err != nil {
 		return err
 	}
-	rtpSess := media.NewRTPSession(d.mediaSession)
-	if err := d.setupRTPSession(rtpSess); err != nil {
+	rtpSess := media.NewRTPSession(med.mediaSession)
+	sdp := d.InviteRequest.Body()
+	if sdp == nil {
+		return fmt.Errorf("no sdp present in INVITE")
+	}
+
+	if err := med.setupRTPSession(sdp, rtpSess); err != nil {
 		return err
 	}
 
 	headers := []sip.Header{sip.NewHeader("Content-Type", "application/sdp")}
-	body := rtpSess.Sess.LocalSDP()
+	d.sections.setPeerSDP(sdp)
+	body := d.sections.completeSDP(rtpSess.Sess.LocalSDP(true))
 	if err := d.DialogServerSession.Respond(183, "Session Progress", body, headers...); err != nil {
 		return err
 	}
+	med.registerDialogCallbacks(&d.dialogCallbacks)
 	return rtpSess.MonitorBackground()
 }
 
@@ -113,13 +146,7 @@ func (d *DialogServerSession) DialogSIP() *sipgo.Dialog {
 }
 
 func (d *DialogServerSession) RemoteContact() *sip.ContactHeader {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.remoteContactTarget != nil {
-		return d.remoteContactTarget
-	}
-	return d.InviteRequest.Contact()
+	return d.remoteContact(d.InviteRequest.Contact())
 }
 
 func (d *DialogServerSession) RespondSDP(body []byte) error {
@@ -130,24 +157,6 @@ func (d *DialogServerSession) RespondSDP(body []byte) error {
 // Answer creates media session and answers
 // After this new AudioReader and AudioWriter are created for audio manipulation
 // NOTE: Not final API
-func (d *DialogServerSession) Answer() error {
-	// Media Exists as early
-	if d.mediaSession != nil {
-		// This will now block until ACK received with 64*T1 as max.
-		if err := d.RespondSDP(d.mediaSession.LocalSDP()); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	if err := d.initMediaSessionFromConf(d.mediaConf); err != nil {
-		return err
-	}
-
-	rtpSess := media.NewRTPSession(d.mediaSession)
-	return d.answerSession(rtpSess)
-}
-
 type AnswerOptions struct {
 	// OnMediaUpdate triggers when media update happens. It is blocking func, so make sure you exit
 	OnMediaUpdate func(d *DialogMedia)
@@ -167,45 +176,56 @@ type AnswerOptions struct {
 	RTPNAT int
 }
 
-// AnswerOptions allows to answer dialog with options
-// Experimental
-//
-// NOTE: API may change
-func (d *DialogServerSession) AnswerOptions(opt AnswerOptions) error {
-	d.mu.Lock()
+// Answer creates media session and answers.
+// After this new AudioReader and AudioWriter are created for audio manipulation.
+func (d *DialogServerSession) Answer(opt AnswerOptions) (*DialogMedia, error) {
+	d.dialogCallbacks.mu.Lock()
 	d.onReferDialog = opt.OnRefer
-	d.onMediaUpdate = opt.OnMediaUpdate
-	d.mu.Unlock()
+	d.dialogCallbacks.mu.Unlock()
 
-	// If media exists as early, only respond 200
-	if d.mediaSession != nil {
-		// Check do codecs match
-		if err := d.RespondSDP(d.mediaSession.LocalSDP()); err != nil {
-			return err
-		}
-		return nil
+	med := &DialogMedia{}
+	med.onMediaUpdate = opt.OnMediaUpdate
+	conf := d.mediaConf
+	conf.update(opt.Codecs, opt.RTPNAT)
+	if err := med.initMediaSessionFromConf(conf); err != nil {
+		return nil, err
 	}
 
-	d.updateMediaConf(opt.Codecs, opt.RTPNAT)
-	if err := d.initMediaSessionFromConf(d.mediaConf); err != nil {
+	d.Dialog.OnState(func(s sip.DialogState) {
+		if s == sip.DialogStateEnded {
+			med.Close()
+		}
+	})
+
+	rtpSess := media.NewRTPSession(med.mediaSession)
+	return med, d.answerSession(med, rtpSess)
+}
+
+// TODO Change answerOptions because codecs or RTPNAT makes no sense here
+func (d *DialogServerSession) AnswerEarlyMedia(m *DialogMedia, opt AnswerOptions) error {
+	d.dialogCallbacks.mu.Lock()
+	d.onReferDialog = opt.OnRefer
+	d.dialogCallbacks.mu.Unlock()
+
+	m.mu.Lock()
+	m.onMediaUpdate = opt.OnMediaUpdate
+	m.mu.Unlock()
+
+	if err := d.RespondSDP(d.sections.completeSDP(m.mediaSession.LocalSDP(true))); err != nil {
 		return err
 	}
-	rtpSess := media.NewRTPSession(d.mediaSession)
-	return d.answerSession(rtpSess)
+	return nil
 }
 
 func (d *DialogServerSession) updateMediaConf(codecs []media.Codec, rtpNAT int) {
 	// Let override of formats
 	conf := &d.mediaConf
-	if codecs != nil {
-		conf.Codecs = codecs
-	}
-	conf.rtpNAT = rtpNAT
+	conf.update(codecs, rtpNAT) // VoIP_Server patch: 0 keeps the configured RTPNAT
 }
 
 // answerSession. It allows answering with custom RTP Session.
 // NOTE: Not final API
-func (d *DialogServerSession) answerSession(rtpSess *media.RTPSession) error {
+func (d *DialogServerSession) answerSession(med *DialogMedia, rtpSess *media.RTPSession) error {
 	// TODO: Use setupRTPSession
 	sess := rtpSess.Sess
 	sdp := d.InviteRequest.Body()
@@ -213,107 +233,64 @@ func (d *DialogServerSession) answerSession(rtpSess *media.RTPSession) error {
 		return fmt.Errorf("no sdp present in INVITE")
 	}
 
-	if err := sess.RemoteSDP(sdp); err != nil {
+	if err := sess.RemoteSDP(sdp, false); err != nil {
 		return err
 	}
 
-	d.mu.Lock()
-	d.initRTPSessionUnsafe(sess, rtpSess)
-	// Close RTP session
-	// d.onCloseUnsafe(func() error {
-	// 	return rtpSess.Close()
-	// })
-	d.mu.Unlock()
+	med.registerDialogCallbacks(&d.dialogCallbacks)
+	med.mu.Lock()
+	med.initRTPSessionUnsafe(sess, rtpSess)
+	med.mu.Unlock()
 
 	// This will now block until ACK received with 64*T1 as max.
 	// How to let caller to cancel this?
-	if err := d.RespondSDP(sess.LocalSDP()); err != nil {
+	d.sections.setPeerSDP(sdp)
+	if err := d.RespondSDP(d.sections.completeSDP(sess.LocalSDP(true))); err != nil {
 		return err
 	}
-
-	if err := sess.Finalize(); err != nil {
-		return err
-	}
-	// fmt.Println("--------SErver finalized")
 
 	// Must be called after media and reader writer is setup
 	return rtpSess.MonitorBackground()
 }
 
-func (d *DialogServerSession) setupRTPSession(rtpSess *media.RTPSession) error {
-	sess := rtpSess.Sess
-	sdp := d.InviteRequest.Body()
-	if sdp == nil {
-		return fmt.Errorf("no sdp present in INVITE")
-	}
-
-	if err := sess.RemoteSDP(sdp); err != nil {
-		return err
-	}
-
-	d.mu.Lock()
-	d.initRTPSessionUnsafe(sess, rtpSess)
-	// Close RTP session
-	// d.onCloseUnsafe(func() error {
-	// 	return rtpSess.Close()
-	// })
-	d.mu.Unlock()
-	return nil
-}
-
 // AnswerLate does answer with Late offer.
-func (d *DialogServerSession) AnswerLate() error {
-	if err := d.initMediaSessionFromConf(d.mediaConf); err != nil {
-		return err
+func (d *DialogServerSession) AnswerLate() (*DialogMedia, error) {
+	m := &DialogMedia{}
+	if err := m.initMediaSessionFromConf(d.mediaConf); err != nil {
+		return nil, err
 	}
-	sess := d.mediaSession
+	sess := m.mediaSession
 	rtpSess := media.NewRTPSession(sess)
-	localSDP := sess.LocalSDP()
+	localSDP := sess.LocalSDP(false)
 
-	d.mu.Lock()
-	d.initRTPSessionUnsafe(sess, rtpSess)
-	// Close RTP session
-	// d.onCloseUnsafe(func() error {
-	// 	return rtpSess.Close()
-	// })
-	d.mu.Unlock()
+	m.mu.Lock()
+	m.initRTPSessionUnsafe(sess, rtpSess)
+	m.mu.Unlock()
+	m.registerDialogCallbacks(&d.dialogCallbacks)
 
 	// This will now block until ACK received with 64*T1 as max.
 	// How to let caller to cancel this?
 	if err := d.RespondSDP(localSDP); err != nil {
-		return err
+		return nil, err
 	}
 	// Must be called after media and reader writer is setup
-	return rtpSess.MonitorBackground()
+	return m, rtpSess.MonitorBackground()
 }
 
 func (d *DialogServerSession) ReadAck(req *sip.Request, tx sip.ServerTransaction) error {
-	// Check do we have some session
-	err := func() error {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		sess := d.mediaSession
-		if sess == nil {
-			return nil
-		}
-		contentType := req.ContentType()
-		if contentType == nil {
-			return nil
-		}
-		body := req.Body()
-		if body != nil && contentType.Value() == "application/sdp" {
-			// This is Late offer response
-			if err := sess.RemoteSDP(body); err != nil {
-				return err
-			}
+	d.dialogCallbacks.mu.Lock()
+	mediaHanshaker := d.mediaHanshaker
+	d.dialogCallbacks.mu.Unlock()
 
-			// Finalize session
-			if err := sess.Finalize(); err != nil {
-				return nil
-			}
+	var err error
+	if mediaHanshaker != nil {
+		if body := req.Body(); body != nil {
+			err = mediaHanshaker.onRemoteSDP(d.Context(), body, true)
 		}
-		return nil
-	}()
+		if err == nil {
+			err = mediaHanshaker.onFinalize(d.Context())
+		}
+	}
 	if err != nil {
 		e := d.Hangup(d.Context())
 		return errors.Join(err, e)
@@ -331,7 +308,22 @@ func (d *DialogServerSession) Hangup(ctx context.Context) error {
 }
 
 func (d *DialogServerSession) ReInvite(ctx context.Context) error {
-	sdp := d.mediaSession.LocalSDP()
+	d.dialogCallbacks.mu.Lock()
+	mediaHanshaker := d.mediaHanshaker
+	d.dialogCallbacks.mu.Unlock()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	sdp, err := mediaHanshaker.onLocalSDP(ctx, false, "")
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			d.dialogCallbacks.abortMedia()
+		}
+	}()
 	contact := d.RemoteContact()
 	req := sip.NewRequest(sip.INVITE, contact.Address)
 	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
@@ -354,18 +346,20 @@ func (d *DialogServerSession) ReInvite(ctx context.Context) error {
 	}
 
 	ack := sip.NewRequest(sip.ACK, cont.Address)
-	return d.WriteRequest(ack)
+	if err := d.WriteRequest(ack); err != nil {
+		return err
+	}
+	d.setRemoteContact(cont)
+	if err := mediaHanshaker.onRemoteSDP(ctx, res.Body(), true); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
-// reInviteMediaSession updates with full new media session
-// media MUST BE Forked
-func (d *DialogServerSession) reInviteMediaSession(ctx context.Context, ms *media.MediaSession) error {
-	sdp := ms.LocalSDP()
-
+func (d *DialogServerSession) reInviteSDP(ctx context.Context, sdp []byte) ([]byte, error) {
 	// NOTE: we do not change original invite request
-	d.mu.Lock()
-	contact := d.remoteContactUnsafe()
-	d.mu.Unlock()
+	contact := d.RemoteContact()
 
 	req := sip.NewRequest(sip.INVITE, contact.Address)
 	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
@@ -373,21 +367,9 @@ func (d *DialogServerSession) reInviteMediaSession(ctx context.Context, ms *medi
 
 	res, err := d.reInviteDo(ctx, req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	// Save new remote target contact and update media
-	return func() error {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		d.remoteContactTarget = res.Contact()
-
-		remoteSDP := res.Body()
-		if err := ms.RemoteSDP(remoteSDP); err != nil {
-			return fmt.Errorf("sdp update media remote SDP applying failed: %w", err)
-		}
-		return d.mediaUpdateUnsafe(ms)
-	}()
+	return res.Body(), nil
 }
 
 func (d *DialogServerSession) reInviteDo(ctx context.Context, req *sip.Request) (*sip.Response, error) {
@@ -424,8 +406,17 @@ func (d *DialogServerSession) reInviteDo(ctx context.Context, req *sip.Request) 
 			}
 		}
 
+		contact := res.Contact()
+		// TODO: Is it regular that contact header is not present
+		if contact == nil {
+			contact = d.RemoteContact()
+			if contact == nil {
+				return res, fmt.Errorf("not sure where to send ack")
+			}
+		}
+
 		// Now do ACK on new Contact
-		if err := d.ack(ctx, res.Contact().Address, nil); err != nil {
+		if err := d.ack(ctx, contact.Address, nil); err != nil {
 			return res, err
 		}
 
@@ -469,11 +460,7 @@ func (d *DialogServerSession) ack(ctx context.Context, remoteTarget sip.Uri, bod
 }
 
 func (d *DialogServerSession) remoteContactUnsafe() *sip.ContactHeader {
-	if d.remoteContactTarget != nil {
-		// Invite update can change contact
-		return d.remoteContactTarget
-	}
-	return d.InviteRequest.Contact()
+	return d.remoteContact(d.InviteRequest.Contact())
 }
 
 // Refer tries todo refer (blind transfer) on call. For more control use ReferOptions
@@ -493,23 +480,26 @@ type ReferServerOptions struct {
 }
 
 func (d *DialogServerSession) ReferOptions(ctx context.Context, referTo sip.Uri, opts ReferServerOptions) error {
-	d.mu.Lock()
-	cont := d.remoteContactUnsafe()
+	cont := d.RemoteContact()
+	d.dialogCallbacks.mu.Lock()
 	if opts.OnNotify != nil {
 		d.onReferNotify = opts.OnNotify
 	}
-	d.mu.Unlock()
+	d.dialogCallbacks.mu.Unlock()
 	return dialogRefer(ctx, d, cont.Address, referTo, d.InviteResponse.Contact().Address, opts.Headers...)
 }
 
 func (d *DialogServerSession) handleReferNotify(req *sip.Request, tx sip.ServerTransaction) {
-	dialogHandleReferNotify(d, req, tx)
+	d.dialogCallbacks.mu.Lock()
+	onReferNotify := d.onReferNotify
+	d.dialogCallbacks.mu.Unlock()
+	dialogHandleReferNotify(d, req, tx, onReferNotify)
 }
 
 func (d *DialogServerSession) handleRefer(dg *Diago, req *sip.Request, tx sip.ServerTransaction) {
-	d.mu.Lock()
+	d.dialogCallbacks.mu.Lock()
 	onRefDialog := d.onReferDialog
-	d.mu.Unlock()
+	d.dialogCallbacks.mu.Unlock()
 	if onRefDialog == nil {
 		tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptable, "Not Acceptable", nil))
 		return
@@ -545,7 +535,36 @@ func (d *DialogServerSession) handleReInvite(req *sip.Request, tx sip.ServerTran
 		return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, err.Error(), nil))
 	}
 
-	return d.handleMediaUpdate(req, tx, d.InviteResponse.Contact())
+	d.dialogCallbacks.mu.Lock()
+	mediaHanshaker := d.mediaHanshaker
+	d.dialogCallbacks.mu.Unlock()
+	if mediaHanshaker != nil {
+		d.setRemoteContact(req.Contact())
+		if err := mediaHanshaker.onRemoteSDP(d.Context(), req.Body(), false); err != nil {
+			return errors.Join(
+				err,
+				tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)),
+			)
+		}
+		localSDP, err := mediaHanshaker.onLocalSDP(d.Context(), true, "")
+		if err != nil {
+			d.dialogCallbacks.abortMedia()
+			return errors.Join(
+				err,
+				tx.Respond(sip.NewResponseFromRequest(req, sip.StatusBadRequest, "Bad Request", nil)),
+			)
+		}
+		res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", localSDP)
+		res.AppendHeader(d.InviteResponse.Contact())
+		res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		if err := tx.Respond(res); err != nil {
+			d.dialogCallbacks.abortMedia()
+			return err
+		}
+		return nil
+	}
+
+	return tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptable, "Not Acceptable", nil))
 }
 
 func (d *DialogServerSession) readSIPInfoDTMF(req *sip.Request, tx sip.ServerTransaction) error {
@@ -566,26 +585,72 @@ func (d *DialogServerSession) readSIPInfoDTMF(req *sip.Request, tx sip.ServerTra
 }
 
 func (d *DialogServerSession) Hold(ctx context.Context) error {
-	m := d.MediaSession().Fork()
-	m.Mode = sdp.ModeSendonly
-	if err := d.reInviteMediaSession(ctx, m); err != nil {
+	d.dialogCallbacks.mu.Lock()
+	mediaHanshaker := d.mediaHanshaker
+	d.dialogCallbacks.mu.Unlock()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	if err := d.reInviteMode(ctx, mediaHanshaker, sdp.ModeSendonly); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (d *DialogServerSession) Unhold(ctx context.Context) error {
-	m := d.MediaSession().Fork()
-	m.Mode = sdp.ModeSendrecv
-	if err := d.reInviteMediaSession(ctx, m); err != nil {
+	d.dialogCallbacks.mu.Lock()
+	mediaHanshaker := d.mediaHanshaker
+	d.dialogCallbacks.mu.Unlock()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	if err := d.reInviteMode(ctx, mediaHanshaker, sdp.ModeSendrecv); err != nil {
 		return err
 	}
 	return nil
 }
 
+func (d *DialogServerSession) reInviteMode(
+	ctx context.Context,
+	mediaHanshaker mediaHanshaker,
+	mode string,
+) error {
+	sdp, err := mediaHanshaker.onLocalSDP(ctx, false, mode)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			d.dialogCallbacks.abortMedia()
+		}
+	}()
+	contact := d.RemoteContact()
+
+	req := sip.NewRequest(sip.INVITE, contact.Address)
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody(sdp)
+
+	res, err := d.reInviteDo(ctx, req)
+	if err != nil {
+		return err
+	}
+	d.setRemoteContact(res.Contact())
+	if err := mediaHanshaker.onRemoteSDP(ctx, res.Body(), true); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 // ReInviteMediaMode sends an in-dialog re-INVITE with the given SDP direction.
+// VoIP_Server patch.
 func (d *DialogServerSession) ReInviteMediaMode(ctx context.Context, mode string) error {
-	m := d.MediaSession().Fork()
-	m.Mode = mode
-	return d.reInviteMediaSession(ctx, m)
+	d.dialogCallbacks.mu.Lock()
+	mediaHanshaker := d.mediaHanshaker
+	d.dialogCallbacks.mu.Unlock()
+	if mediaHanshaker == nil {
+		return fmt.Errorf("dialog media is not initialized")
+	}
+	return d.reInviteMode(ctx, mediaHanshaker, mode)
 }

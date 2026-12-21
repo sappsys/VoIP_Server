@@ -6,20 +6,33 @@ import (
 	"github.com/emiago/sipgo/sip"
 )
 
-// DialTarget returns the SIP URI, UDP/TCP destination (host:port), and transport for outbound INVITEs.
+// DialTarget returns the SIP URI, UDP/TCP destination (host:port), and transport for
+// outbound INVITEs. A phone that restarted or changed address leaves its old binding
+// behind until it expires, so the newest one that still answers is used.
 func (r *Registrar) DialTarget(extension string) (sip.Uri, string, string, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	list := r.bindings[extension]
 	now := time.Now()
-	for _, b := range list {
-		if b.Expires.After(now) {
-			uri, dest, transport := bindingToDialTarget(extension, b)
-			return uri, dest, transport, true
+	best := -1
+	for i := len(list) - 1; i >= 0; i-- {
+		if !list[i].Expires.After(now) {
+			continue
+		}
+		if !list[i].unreachable() {
+			best = i
+			break
+		}
+		if best < 0 {
+			best = i
 		}
 	}
-	r.log.Debug("contact lookup miss", "extension", extension)
-	return sip.Uri{}, "", "", false
+	if best < 0 {
+		r.log.Debug("contact lookup miss", "extension", extension)
+		return sip.Uri{}, "", "", false
+	}
+	uri, dest, transport := bindingToDialTarget(extension, list[best])
+	return uri, dest, transport, true
 }
 
 func (r *Registrar) ContactURI(extension string) (sip.Uri, bool) {
@@ -28,7 +41,7 @@ func (r *Registrar) ContactURI(extension string) (sip.Uri, bool) {
 }
 
 func bindingToDialTarget(extension string, b Binding) (sip.Uri, string, string) {
-	uri := b.Contact.Address
+	uri := *b.Contact.Address.Clone() // the parameters below must not leak into the binding
 	if uri.User == "" {
 		uri.User = extension
 	}

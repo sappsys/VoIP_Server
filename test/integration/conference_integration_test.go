@@ -17,13 +17,13 @@ import (
 // playing MOH rather than dropping it).
 func TestREQ_CONF_PINThenSoloMOH(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"111": "andy"},
+		Extensions:  map[string]string{"111": "testpass"},
 		Conferences: []confSpec{{Number: "600", PIN: "1234", Max: 8}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	phone := newHandset(t, pbx.Port, "111", "andy")
+	phone := newHandset(t, pbx.Port, "111", "testpass")
 	phone.register()
 
 	out, err := phone.invite(ctx, "600", nil)
@@ -53,13 +53,13 @@ func TestREQ_CONF_PINThenSoloMOH(t *testing.T) {
 // REQ-CONF-PIN-2: an incorrect PIN is rejected (participant not admitted).
 func TestREQ_CONF_WrongPINNotAdmitted(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"111": "andy"},
+		Extensions:  map[string]string{"111": "testpass"},
 		Conferences: []confSpec{{Number: "600", PIN: "1234", Max: 8}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	phone := newHandset(t, pbx.Port, "111", "andy")
+	phone := newHandset(t, pbx.Port, "111", "testpass")
 	phone.register()
 
 	out, err := phone.invite(ctx, "600", nil)
@@ -103,14 +103,14 @@ func joinConference(t *testing.T, ctx context.Context, phone *handset, pin strin
 // REQ-CONF-3: two admitted participants must hear each other via the mixer (not MOH-only).
 func TestREQ_CONF_TwoParticipantsMixerAudio(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"110": "andy", "111": "andy"},
+		Extensions:  map[string]string{"110": "testpass", "111": "testpass"},
 		Conferences: []confSpec{{Number: "600", PIN: "1234", Max: 8}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	a := newHandset(t, pbx.Port, "111", "andy")
-	b := newHandset(t, pbx.Port, "110", "andy")
+	a := newHandset(t, pbx.Port, "111", "testpass")
+	b := newHandset(t, pbx.Port, "110", "testpass")
 	a.register()
 	b.register()
 
@@ -135,14 +135,14 @@ func TestREQ_CONF_TwoParticipantsMixerAudio(t *testing.T) {
 // REQ-CONF-4: when a room drops from two participants to one, MOH restarts for the survivor.
 func TestREQ_CONF_DropToOneRestartsMOH(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"110": "andy", "111": "andy"},
+		Extensions:  map[string]string{"110": "testpass", "111": "testpass"},
 		Conferences: []confSpec{{Number: "600", PIN: "1234", Max: 8}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	a := newHandset(t, pbx.Port, "111", "andy")
-	b := newHandset(t, pbx.Port, "110", "andy")
+	a := newHandset(t, pbx.Port, "111", "testpass")
+	b := newHandset(t, pbx.Port, "110", "testpass")
 	a.register()
 	b.register()
 
@@ -172,14 +172,14 @@ func TestREQ_CONF_DropToOneRestartsMOH(t *testing.T) {
 // REQ-CONF-5: phone hold during a conference must not start MOH or drop participant count.
 func TestREQ_CONF_HoldDoesNotStartMOH(t *testing.T) {
 	pbx := startPBX(t, pbxOptions{
-		Extensions:  map[string]string{"110": "andy", "111": "andy"},
+		Extensions:  map[string]string{"110": "testpass", "111": "testpass"},
 		Conferences: []confSpec{{Number: "600", PIN: "1234", Max: 8}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	a := newHandset(t, pbx.Port, "111", "andy")
-	b := newHandset(t, pbx.Port, "110", "andy")
+	a := newHandset(t, pbx.Port, "111", "testpass")
+	b := newHandset(t, pbx.Port, "110", "testpass")
 	a.register()
 	b.register()
 

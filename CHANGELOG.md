@@ -6,7 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with
 an `alpha` or `beta` prerelease suffix.
 
-## [Unreleased]
+## [v0.2.1beta] - 2026-12-21
+
+### Added
+
+- Transfer by hanging up after dialling the target (REQ-XFER-2), also while it rings; `[features] transfer_on_hangup`
+- Multicast paging
+- `inbound_hosts` for trunks whose provider calls from other addresses
+- `[media] rtp_port_start` / `rtp_port_end`, a fixed port range for firewalls
+- Conference rooms without a PIN
+- Clean shutdown: SIGTERM hangs up all calls
+- Registrations survive a restart, so phones can be called at once instead of after their next REGISTER
+- Half a second of silence before announcements, while the phone opens its audio
+- A `call ended` log line for every call from an extension or trunk: who called whom, the route, how long it lasted, whether a phone answered, ring and talk time, and the SIP status if the PBX refused it
+
+### Fixed
+
+- Calls stay up after transfer, park and retrieve when the party that arranged them hangs up
+- A failed transfer gives the call back instead of dropping it
+- Resuming within about two seconds of holding left the call silent
+- G.729 and G.723 could never be negotiated; phones with their own dynamic payload numbers (G.726) were not heard
+- One RTP packet of an unexpected payload type could block a call's audio for good
+- A stray packet reaching a call's media port before the phone's own audio could leave the call silent in one direction (phones behind NAT)
+- A conference could lock up when a participant put it on hold
+- G.729 data race between simultaneous calls
+- Malformed SIP, SDP or RTP no longer stops the server
+- Video is set up with the call, without extra re-INVITEs; `external_host` is no longer needed for it
+- `[[web.users]]` in `config.toml` was ignored; passwords changed in the web UI now survive a restart
+- The web UI reports failed saves instead of hiding them, and works without internet access
+- `deploy.sh` always builds, and stops if the build fails
+
+### Changed
+
+- **Callers that are neither an extension nor a trunk are refused.** Star codes, paging and trunk calls need a registered address or the password
+- Video needs `video_enabled` on both extensions
+- The ring timeout of a sequential hunt group applies to each member
+- Parking on an occupied slot is refused
+- `extensions/example.toml` is never loaded as an extension
+- An empty or default `session_secret` is replaced by a random one, so logins end at a restart
+- Keepalive intervals of 0 turn the keepalive off
+- G.723 is offered last
+- diago upgraded from v0.29.0 to v0.42.2 and sipgo from v1.4.0 to v1.7.5. Our remaining diago changes are listed in `third_party/diago/VOIP_SERVER_PATCHES.md`
 
 ## [v0.2.0beta] - 2026-07-04
 

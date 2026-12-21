@@ -3,6 +3,7 @@ package message
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,9 @@ type Handler struct {
 	domain   string
 	client   *sipgo.Client
 	log      *slog.Logger
+
+	flushMu  sync.Mutex
+	flushing map[string]bool // extensions whose queue is being delivered
 }
 
 func New(reg *registrar.Registrar, exts map[string]*config.Extension, features router.FeatureCodes, domain string, log *slog.Logger) *Handler {
@@ -49,7 +53,7 @@ func (h *Handler) SetStore(st *store.Store) {
 }
 
 func (h *Handler) Attach(server *sipgo.Server) {
-	server.OnMessage(h.handleMessage)
+	server.OnMessage(registrar.Guard(h.log, h.handleMessage))
 }
 
 func (h *Handler) SetClient(client *sipgo.Client) {
@@ -104,7 +108,7 @@ func (h *Handler) handleMessage(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 
-	uri, dest, _, ok := h.reg.DialTarget(target)
+	uri, dest, transport, ok := h.reg.DialTarget(target)
 	if !ok {
 		if h.store != nil {
 			ct := contentType(req)
@@ -129,34 +133,35 @@ func (h *Handler) handleMessage(req *sip.Request, tx sip.ServerTransaction) {
 
 	out := buildForwardRequest(req, uri)
 	out.SetDestination(dest)
+	setTransport(out, transport)
 
 	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
 	defer cancel()
 
-	outTx, err := client.TransactionRequest(ctx, out)
+	res, err := client.Do(ctx, out)
 	if err != nil {
 		h.log.Warn("message relay failed", "from", from, "to", target, "dest", dest, "error", err)
-		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil))
+		code, reason := sip.StatusServiceUnavailable, "Service Unavailable"
+		if ctx.Err() != nil {
+			code, reason = sip.StatusGatewayTimeout, "Gateway Timeout"
+		}
+		_ = tx.Respond(sip.NewResponseFromRequest(req, code, reason, nil))
 		return
 	}
+	h.log.Info("message relayed", "from", from, "to", target, "status", res.StatusCode, "bytes", len(req.Body()))
+	resp := sip.NewResponseFromRequest(req, res.StatusCode, res.Reason, nil)
+	if ct := res.GetHeader("Content-Type"); ct != nil {
+		resp.AppendHeader(ct)
+	}
+	if body := res.Body(); len(body) > 0 {
+		resp.SetBody(body)
+	}
+	_ = tx.Respond(resp)
+}
 
-	select {
-	case res := <-outTx.Responses():
-		if res == nil {
-			_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusGatewayTimeout, "Gateway Timeout", nil))
-			return
-		}
-		h.log.Info("message relayed", "from", from, "to", target, "status", res.StatusCode, "bytes", len(req.Body()))
-		resp := sip.NewResponseFromRequest(req, res.StatusCode, res.Reason, nil)
-		if ct := res.GetHeader("Content-Type"); ct != nil {
-			resp.AppendHeader(ct)
-		}
-		if body := res.Body(); len(body) > 0 {
-			resp.SetBody(body)
-		}
-		_ = tx.Respond(resp)
-	case <-ctx.Done():
-		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusGatewayTimeout, "Gateway Timeout", nil))
+func setTransport(req *sip.Request, transport string) {
+	if transport != "" {
+		req.SetTransport(strings.ToUpper(transport))
 	}
 }
 
@@ -219,6 +224,24 @@ func (h *Handler) OnRecipientOnline(ext string) {
 	if h.store == nil {
 		return
 	}
+	// A phone may register again while its messages are still being delivered; a
+	// second run would send them twice.
+	h.flushMu.Lock()
+	if h.flushing[ext] {
+		h.flushMu.Unlock()
+		return
+	}
+	if h.flushing == nil {
+		h.flushing = make(map[string]bool)
+	}
+	h.flushing[ext] = true
+	h.flushMu.Unlock()
+	defer func() {
+		h.flushMu.Lock()
+		delete(h.flushing, ext)
+		h.flushMu.Unlock()
+	}()
+
 	n, err := h.DeliverPending(ext)
 	if err != nil {
 		h.log.Warn("offline message flush", "extension", ext, "error", err)
@@ -237,24 +260,29 @@ func (h *Handler) DeliverPending(recipient string) (int, error) {
 	}
 	delivered := 0
 	for _, msg := range pending {
-		if h.relayStored(msg) {
-			if err := h.store.MarkOfflineMessageDelivered(msg.ID); err != nil {
-				return delivered, err
-			}
-			delivered++
+		ok, reachable := h.relayStored(msg)
+		if !reachable {
+			break // the next registration tries again
 		}
+		if !ok {
+			continue // refused by the phone; do not hold back the rest
+		}
+		if err := h.store.MarkOfflineMessageDelivered(msg.ID); err != nil {
+			return delivered, err
+		}
+		delivered++
 	}
 	return delivered, nil
 }
 
-func (h *Handler) relayStored(msg store.OfflineMessage) bool {
+func (h *Handler) relayStored(msg store.OfflineMessage) (delivered, reachable bool) {
 	client := h.client
 	if client == nil {
-		return false
+		return false, false
 	}
-	uri, dest, _, ok := h.reg.DialTarget(msg.Recipient)
+	uri, dest, transport, ok := h.reg.DialTarget(msg.Recipient)
 	if !ok {
-		return false
+		return false, false
 	}
 	req := sip.NewRequest(sip.MESSAGE, uri)
 	req.AppendHeader(&sip.FromHeader{Address: sip.Uri{User: msg.Sender, Host: h.domain}})
@@ -262,19 +290,15 @@ func (h *Handler) relayStored(msg store.OfflineMessage) bool {
 	req.AppendHeader(sip.NewHeader("Content-Type", msg.ContentType))
 	req.SetBody(msg.Body)
 	req.SetDestination(dest)
+	setTransport(req, transport)
 
 	ctx, cancel := context.WithTimeout(context.Background(), relayTimeout)
 	defer cancel()
-	outTx, err := client.TransactionRequest(ctx, req)
+	res, err := client.Do(ctx, req)
 	if err != nil {
-		return false
+		return false, false
 	}
-	select {
-	case res := <-outTx.Responses():
-		return res != nil && res.StatusCode >= 200 && res.StatusCode < 300
-	case <-ctx.Done():
-		return false
-	}
+	return res.IsSuccess(), true
 }
 
 func contentType(req *sip.Request) string {

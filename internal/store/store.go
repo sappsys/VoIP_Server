@@ -1,15 +1,33 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
+// handle is the open database. Restoring a backup replaces it while calls go on.
+type handle struct{ atomic.Pointer[sql.DB] }
+
+func newHandle(db *sql.DB) *handle {
+	h := &handle{}
+	h.Store(db)
+	return h
+}
+
+func (h *handle) Exec(q string, args ...any) (sql.Result, error) { return h.Load().Exec(q, args...) }
+func (h *handle) Query(q string, args ...any) (*sql.Rows, error) { return h.Load().Query(q, args...) }
+func (h *handle) QueryRow(q string, args ...any) *sql.Row        { return h.Load().QueryRow(q, args...) }
+func (h *handle) Begin() (*sql.Tx, error)                        { return h.Load().Begin() }
+func (h *handle) Close() error                                   { return h.Load().Close() }
+
 type Store struct {
-	db *sql.DB
+	db *handle
 }
 
 type WebUser struct {
@@ -59,7 +77,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: newHandle(db)}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -157,6 +175,14 @@ CREATE TABLE IF NOT EXISTS offline_messages (
   delivered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_offline_pending ON offline_messages(recipient) WHERE delivered_at IS NULL;
+CREATE TABLE IF NOT EXISTS registrations (
+  id INTEGER PRIMARY KEY,
+  extension TEXT NOT NULL,
+  contact TEXT NOT NULL,
+  source TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  granted_seconds INTEGER NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -175,6 +201,7 @@ func (s *Store) migrateLegacy() error {
 		`ALTER TABLE paging_groups ADD COLUMN multicast_address TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE paging_groups ADD COLUMN channel INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE paging_groups ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE web_users ADD COLUMN config_hash TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, q := range alters {
 		_, _ = s.db.Exec(q)
@@ -199,24 +226,31 @@ func (s *Store) seedDefaultAdmin() error {
 	return err
 }
 
-func (s *Store) SyncWebUsers(users []struct {
-	Username string
-	Password string
-	Role     string
-}) error {
-	for _, u := range users {
-		hash, err := HashPassword(u.Password)
-		if err != nil {
-			return err
-		}
-		_, err = s.db.Exec(`INSERT INTO web_users(username, password_hash, role, created_at) VALUES(?,?,?,?)
-			ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash, role=excluded.role`,
-			u.Username, hash, u.Role, time.Now().UTC().Format(time.RFC3339))
-		if err != nil {
-			return err
-		}
+// SyncConfigUser applies a [[web.users]] entry. It does nothing if the entry is the
+// one applied last time, so a password changed in the web UI survives a restart.
+func (s *Store) SyncConfigUser(username, password, role string) error {
+	sum := sha256.Sum256([]byte(role + "\x00" + password))
+	entry := hex.EncodeToString(sum[:]) // bcrypt reads 72 bytes at most
+	var applied string
+	err := s.db.QueryRow(`SELECT config_hash FROM web_users WHERE username=?`, username).Scan(&applied)
+	if err != nil && err != sql.ErrNoRows {
+		return err
 	}
-	return nil
+	if applied != "" && CheckPassword(applied, entry) {
+		return nil
+	}
+	if applied, err = HashPassword(entry); err != nil {
+		return err
+	}
+	hash, err := HashPassword(password)
+	if err != nil {
+		return err
+	}
+	if err := s.UpsertWebUser(username, hash, role); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE web_users SET config_hash=? WHERE username=?`, applied, username)
+	return err
 }
 
 // Web users
@@ -456,11 +490,14 @@ func (s *Store) CreateConference(name, number, pin string, maxParticipants int) 
 	if maxParticipants < 2 {
 		maxParticipants = 16
 	}
-	hash, err := HashPassword(pin)
-	if err != nil {
-		return err
+	hash := "" // no PIN: open to everyone
+	if pin != "" {
+		var err error
+		if hash, err = HashPassword(pin); err != nil {
+			return err
+		}
 	}
-	_, err = s.db.Exec(`INSERT INTO conferences(name, number, pin_hash, max_participants) VALUES(?,?,?,?)`,
+	_, err := s.db.Exec(`INSERT INTO conferences(name, number, pin_hash, max_participants) VALUES(?,?,?,?)`,
 		name, number, hash, maxParticipants)
 	return err
 }

@@ -9,7 +9,7 @@ transport = "udp"
 external_host = "192.168.1.100"
 realm = "voip.local"
 moh_dir = "assets/moh"
-# SIP OPTIONS keepalive to registered phones (seconds). Default 30.
+# SIP OPTIONS keepalive to registered phones (seconds). Default 30. Set 0 to disable.
 options_keepalive_seconds = 30
 # SIP OPTIONS keepalive to trunks with keepalive=options (seconds). Default 30. Set 0 to disable.
 trunk_keepalive_seconds = 30
@@ -34,10 +34,15 @@ level = "info"
 
 # Voice codecs offered in SDP (preference order, first = most preferred).
 # SDP negotiation: PCMU PCMA G722 G729 G723-63 G723-53 G726-32 G726-16 G726-24 G726-40
-# Bridged transcoding (pure Go): PCMU PCMA G722 G729 G726-* — G.723 is offer-only until a codec is added.
+# Transcoded when two phones differ: PCMU PCMA G722 G729 G726-*. G.723 only works between
+# two phones that both use it, so keep it last.
 # Omit to use the full default set. telephone-event (DTMF) is added automatically.
 [media]
-codecs = ["PCMU", "PCMA", "G722", "G729", "G723-63", "G723-53", "G726-32", "G726-16", "G726-24", "G726-40"]
+codecs = ["PCMU", "PCMA", "G722", "G729", "G726-32", "G726-16", "G726-24", "G726-40", "G723-63", "G723-53"]
+# UDP ports for audio and video, to open on a firewall (4 per audio call, 8 with video).
+# Without them the system picks any free port. Needs a restart.
+# rtp_port_start = 10000
+# rtp_port_end = 12000
 
 [limits]
 max_calls = 200
@@ -48,6 +53,7 @@ ring_timeout_seconds = 30
 
 [web]
 listen = "0.0.0.0:7030"
+# Left as it is, a random secret is used and logins end at every restart.
 session_secret = "change-me-in-production"
 session_ttl_hours = 24
 
@@ -90,7 +96,10 @@ park = "*85"
 park_retrieve = "*86"
 dnd_activate = "*78"
 dnd_deactivate = "*79"
+# Hanging up after dialling a number with a call on hold transfers the held party.
+transfer_on_hangup = true
 
+# Web users. A password changed in the web UI stays until the entry here changes.
 [[web.users]]
 username = "admin"
 password = "admin"
@@ -105,6 +114,7 @@ role = "admin"
 # username = "trunkuser"
 # password = "trunkpass"
 # transport = "udp"
+# inbound_hosts = ["203.0.113.0/24"]  # further addresses the provider calls from
 # keepalive = "options"   # options (default), register (SIP REGISTER refresh), or off
 # keepalive_seconds = 30  # OPTIONS interval for NAT/liveness (per trunk)
 # register_expiry_seconds = 3600  # REGISTER Expires for re-registration (per trunk)

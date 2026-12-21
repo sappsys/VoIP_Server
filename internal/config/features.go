@@ -16,6 +16,14 @@ type FeaturesConfig struct {
 	ParkRetrieve  string `toml:"park_retrieve"`
 	DNDActivate   string `toml:"dnd_activate"`
 	DNDDeactivate string `toml:"dnd_deactivate"`
+	// TransferOnHangup completes a transfer when the holder of a call hangs up after
+	// dialling another number (default true).
+	TransferOnHangup *bool `toml:"transfer_on_hangup"`
+}
+
+// HangupTransfer reports whether hanging up transfers a held call.
+func (f FeaturesConfig) HangupTransfer() bool {
+	return f.TransferOnHangup == nil || *f.TransferOnHangup
 }
 
 func normalizeStarCode(s string) string {

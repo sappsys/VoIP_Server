@@ -2,6 +2,7 @@ package pbx
 
 import (
 	"context"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/hunt"
 	"github.com/sappsys/VoIP_Server/internal/registrar"
 	"github.com/sappsys/VoIP_Server/internal/store"
+	"github.com/sappsys/VoIP_Server/internal/trunk"
 )
 
 // mockDialer records outbound INVITE attempts for test assertions.
@@ -88,11 +90,8 @@ func newTestServerLight(t *testing.T) (*Server, *store.Store, *mockDialer) {
 	reg.RegisterForTest("102", sip.Uri{User: "102", Host: "127.0.0.1", Port: 5060})
 
 	registry := call.NewRegistry()
-	bridge := call.BridgePair{Registry: registry}
-	bridge.RecordCall = func(caller, callee string) {
-		_ = st.SetLastDialed(caller, callee)
-		_ = st.SetLastCaller(callee, caller)
-	}
+	log := slog.New(slog.DiscardHandler)
+	calls := call.NewManager(cfg.Limits.MaxCalls)
 
 	md := &mockDialer{}
 	srv := &Server{
@@ -102,14 +101,17 @@ func newTestServerLight(t *testing.T) (*Server, *store.Store, *mockDialer) {
 		exts:       exts,
 		store:      st,
 		reg:        reg,
-		calls:      call.NewManager(cfg.Limits.MaxCalls),
+		calls:      calls,
 		registry:   registry,
 		park:       call.NewParkLot(),
-		hunt:       hunt.NewHandler(reg, nil, &bridge, 15),
-		bridge:     bridge,
+		hunt:       hunt.NewHandler(reg, log),
+		bridge:     &call.BridgePair{Registry: registry, Calls: calls, Log: log},
+		log:        log,
+		trunk:      trunk.NewHandler(st, reg, cfg, log),
 		features:   cfg.Features.FeatureCodes(),
 		testDialer: md,
 		testRingCaller: func(ctx context.Context, in *diago.DialogServerSession) error {
+			<-ctx.Done()
 			return ctx.Err()
 		},
 	}

@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -27,7 +29,8 @@ type Config struct {
 	Sounds   SoundsConfig   `toml:"sounds"`
 	Tones    TonesConfig    `toml:"tones"`
 	Trunks   []TrunkConfig  `toml:"trunks"`
-	Users    []WebUser      `toml:"web.users"`
+	// Users are the [[web.users]] entries (Web.Users).
+	Users []WebUser `toml:"-"`
 }
 
 type ServerConfig struct {
@@ -35,14 +38,16 @@ type ServerConfig struct {
 	BindPort     int      `toml:"bind_port"`
 	Transport    string   `toml:"transport"`  // udp, tcp, or comma-separated (e.g. "udp,tcp")
 	Transports   []string `toml:"transports"` // optional list; overrides transport when set
-	ExternalHost string `toml:"external_host"`
-	Realm        string `toml:"realm"`
-	MOHDir       string `toml:"moh_dir"`
-	MOHFile      string `toml:"moh_file"` // deprecated: parent directory used when moh_dir is empty
-	// OptionsKeepaliveSeconds sends SIP OPTIONS to registered phones (0 = disabled).
-	OptionsKeepaliveSeconds int `toml:"options_keepalive_seconds"`
-	// TrunkKeepaliveSeconds sends SIP OPTIONS to enabled trunks with keepalive=options (0 = disabled).
-	TrunkKeepaliveSeconds int `toml:"trunk_keepalive_seconds"`
+	ExternalHost string   `toml:"external_host"`
+	Realm        string   `toml:"realm"`
+	MOHDir       string   `toml:"moh_dir"`
+	MOHFile      string   `toml:"moh_file"` // deprecated: parent directory used when moh_dir is empty
+	// OptionsKeepaliveSeconds sends SIP OPTIONS to registered phones. Default 30; 0 in
+	// the file disables it.
+	OptionsKeepaliveSeconds Seconds `toml:"options_keepalive_seconds"`
+	// TrunkKeepaliveSeconds is the default interval for trunks with keepalive=options,
+	// with the same meaning of 0.
+	TrunkKeepaliveSeconds Seconds `toml:"trunk_keepalive_seconds"`
 	// RegisterMinExpiry rejects shorter REGISTER Expires values (seconds).
 	RegisterMinExpiry int `toml:"register_min_expiry"`
 	// RegisterMaxExpiry caps REGISTER Expires (seconds).
@@ -56,20 +61,41 @@ type MediaConfig struct {
 	// Codecs is an ordered list of codec IDs (e.g. PCMU, G722, G729).
 	// Empty uses the built-in default set.
 	Codecs []string `toml:"codecs"`
+	// RTPPortStart and RTPPortEnd (inclusive) are the UDP ports used for audio and
+	// video. Both 0 lets the system choose.
+	RTPPortStart int `toml:"rtp_port_start"`
+	RTPPortEnd   int `toml:"rtp_port_end"`
+}
+
+// minRTPPorts is room for one video call: RTP and RTCP, audio and video, two legs.
+const minRTPPorts = 8
+
+func (m MediaConfig) validate() error {
+	if m.RTPPortStart == 0 && m.RTPPortEnd == 0 {
+		return nil
+	}
+	if m.RTPPortStart < 1024 || m.RTPPortEnd > 65535 || m.RTPPortStart%2 != 0 {
+		return fmt.Errorf("media: rtp_port_start must be an even port from 1024 and rtp_port_end at most 65535")
+	}
+	if m.RTPPortEnd-m.RTPPortStart+1 < minRTPPorts {
+		return fmt.Errorf("media: the RTP port range needs at least %d ports (4 per audio call)", minRTPPorts)
+	}
+	return nil
 }
 
 type LimitsConfig struct {
-	MaxCalls               int `toml:"max_calls"`
-	MaxExtensions          int `toml:"max_extensions"`
-	MaxCallsPerExtension   int `toml:"max_calls_per_extension"`
-	DialTimeoutSeconds     int `toml:"dial_timeout_seconds"`
-	RingTimeoutSeconds     int `toml:"ring_timeout_seconds"`
+	MaxCalls             int `toml:"max_calls"`
+	MaxExtensions        int `toml:"max_extensions"`
+	MaxCallsPerExtension int `toml:"max_calls_per_extension"`
+	DialTimeoutSeconds   int `toml:"dial_timeout_seconds"`
+	RingTimeoutSeconds   int `toml:"ring_timeout_seconds"`
 }
 
 type WebConfig struct {
-	Listen          string `toml:"listen"`
-	SessionSecret   string `toml:"session_secret"`
-	SessionTTLHours int    `toml:"session_ttl_hours"`
+	Listen          string    `toml:"listen"`
+	SessionSecret   string    `toml:"session_secret"`
+	SessionTTLHours int       `toml:"session_ttl_hours"`
+	Users           []WebUser `toml:"users"`
 }
 
 type WebUser struct {
@@ -110,13 +136,34 @@ type TrunkConfig struct {
 	Username  string `toml:"username"`
 	Password  string `toml:"password"`
 	Transport string `toml:"transport"`
+	// InboundHosts are further hosts, addresses or networks (CIDR) the provider sends
+	// calls from. Calls from Server are always accepted.
+	InboundHosts []string `toml:"inbound_hosts,omitempty"`
 	// Keepalive: options (default), register, or off.
 	Keepalive string `toml:"keepalive"`
-	// KeepaliveSeconds is the OPTIONS ping interval for NAT/liveness (default 30).
-	KeepaliveSeconds int `toml:"keepalive_seconds"`
+	// KeepaliveSeconds is the OPTIONS ping interval for NAT/liveness (default:
+	// server.trunk_keepalive_seconds; 0 in the file disables it).
+	KeepaliveSeconds Seconds `toml:"keepalive_seconds"`
 	// RegisterExpirySeconds is the REGISTER Expires sent to the provider (default 3600).
 	RegisterExpirySeconds int  `toml:"register_expiry_seconds"`
 	Enabled               bool `toml:"enabled"`
+}
+
+// Seconds is an interval for which 0 in the file means off. The zero value means
+// "not set", so that it can get a default.
+type Seconds int
+
+const KeepaliveOff Seconds = -1
+
+func (k *Seconds) UnmarshalTOML(v any) error {
+	n, ok := v.(int64)
+	if !ok || n < 0 {
+		return fmt.Errorf("keepalive interval must be a number >= 0, not %v", v)
+	}
+	if *k = Seconds(n); n == 0 {
+		*k = KeepaliveOff
+	}
+	return nil
 }
 
 type Extension struct {
@@ -140,6 +187,7 @@ func LoadConfig(path string) (*Config, error) {
 	if _, err := toml.Decode(string(data), &cfg); err != nil {
 		return nil, err
 	}
+	cfg.Users = cfg.Web.Users
 	setDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -200,9 +248,6 @@ func setDefaults(cfg *Config) {
 	if cfg.Web.Listen == "" {
 		cfg.Web.Listen = "0.0.0.0:7030"
 	}
-	if cfg.Web.SessionSecret == "" {
-		cfg.Web.SessionSecret = "change-me-in-production"
-	}
 	if cfg.Web.SessionTTLHours == 0 {
 		cfg.Web.SessionTTLHours = 24
 	}
@@ -219,9 +264,6 @@ func setDefaults(cfg *Config) {
 	setFeatureDefaults(&cfg.Features)
 	setNATDefaults(cfg)
 	cfg.Tones.ApplyDefaults()
-	if len(cfg.Users) == 0 {
-		cfg.Users = []WebUser{{Username: "admin", Password: "admin", Role: "admin"}}
-	}
 	for i := range cfg.Trunks {
 		if cfg.Trunks[i].Transport == "" {
 			cfg.Trunks[i].Transport = "udp"
@@ -248,11 +290,24 @@ func (c *Config) Validate() error {
 	if err := c.validateFeatures(); err != nil {
 		return err
 	}
+	if err := c.Media.validate(); err != nil {
+		return err
+	}
 	if err := c.Tones.Validate(); err != nil {
 		return err
 	}
 	if c.Server.RegisterMaxExpiry < c.Server.RegisterMinExpiry {
 		return fmt.Errorf("server.register_max_expiry must be >= register_min_expiry")
+	}
+	users := map[string]bool{}
+	for _, u := range c.Users {
+		if u.Username == "" || u.Password == "" || users[u.Username] {
+			return fmt.Errorf("web.users: every user needs a unique username and a password")
+		}
+		users[u.Username] = true
+		if u.Role != "" && u.Role != "admin" && u.Role != "user" {
+			return fmt.Errorf("web.users: %s: role must be admin or user", u.Username)
+		}
 	}
 	if len(c.Trunks) > 10 {
 		return fmt.Errorf("maximum 10 trunks allowed")
@@ -266,15 +321,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate trunk prefix %q", t.Prefix)
 		}
 		seen[t.Prefix] = true
+		for _, h := range t.InboundHosts {
+			if _, _, err := net.ParseCIDR(h); strings.Contains(h, "/") && err != nil {
+				return fmt.Errorf("trunk %q: inbound_hosts: %w", t.Name, err)
+			}
+		}
 		mode, err := NormalizeTrunkKeepalive(t.Keepalive)
 		if err != nil {
 			return fmt.Errorf("trunk %q: %w", t.Name, err)
 		}
 		if mode == "register" && t.Username == "" {
 			return fmt.Errorf("trunk %q: keepalive register requires username", t.Name)
-		}
-		if t.KeepaliveSeconds < 0 {
-			return fmt.Errorf("trunk %q: keepalive_seconds must be >= 0", t.Name)
 		}
 		if t.RegisterExpirySeconds < 0 {
 			return fmt.Errorf("trunk %q: register_expiry_seconds must be >= 0", t.Name)
@@ -293,6 +350,15 @@ func (c *Config) ResolvePath(rel string) string {
 	return filepath.Join(filepath.Dir(c.Database.Path), "..", rel)
 }
 
+// exampleExtension is the documented template. It has a published password, so it
+// never becomes an extension.
+const exampleExtension = "example.toml"
+
+var extensionPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+
+// ValidExtension reports whether ext can be an extension, and thus a file name.
+func ValidExtension(ext string) bool { return extensionPattern.MatchString(ext) }
+
 func LoadExtensions(dir string, defaultMaxSimCalls int) (map[string]*Extension, error) {
 	if defaultMaxSimCalls <= 0 {
 		defaultMaxSimCalls = DefaultMaxCallsPerExtension
@@ -306,7 +372,7 @@ func LoadExtensions(dir string, defaultMaxSimCalls int) (map[string]*Extension, 
 		return nil, err
 	}
 	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".toml" {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".toml" || e.Name() == exampleExtension {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
@@ -315,11 +381,12 @@ func LoadExtensions(dir string, defaultMaxSimCalls int) (map[string]*Extension, 
 			return nil, err
 		}
 		var ext Extension
-		if _, err := toml.Decode(string(data), &ext); err != nil {
+		md, err := toml.Decode(string(data), &ext)
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		if ext.Extension == "" {
-			return nil, fmt.Errorf("%s: missing extension", path)
+		if !ValidExtension(ext.Extension) {
+			return nil, fmt.Errorf("%s: missing or invalid extension %q", path, ext.Extension)
 		}
 		if ext.MaxSimultaneousCalls == 0 {
 			ext.MaxSimultaneousCalls = defaultMaxSimCalls
@@ -327,10 +394,10 @@ func LoadExtensions(dir string, defaultMaxSimCalls int) (map[string]*Extension, 
 		if ext.DisplayName == "" {
 			ext.DisplayName = ext.Extension
 		}
-		if !strings.Contains(string(data), "enabled") {
+		if !md.IsDefined("enabled") {
 			ext.Enabled = true
 		}
-		if !strings.Contains(string(data), "call_waiting") {
+		if !md.IsDefined("call_waiting") {
 			ext.CallWaiting = true
 		}
 		out[ext.Extension] = &ext
@@ -338,21 +405,89 @@ func LoadExtensions(dir string, defaultMaxSimCalls int) (map[string]*Extension, 
 	return out, nil
 }
 
+// SaveExtension writes the file of an extension. The old file stays intact until the
+// new one is complete, also if the power fails in between.
 func SaveExtension(dir string, ext *Extension) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if !ValidExtension(ext.Extension) {
+		return fmt.Errorf("invalid extension %q: use letters, digits, - and _", ext.Extension)
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, ext.Extension+".toml")
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(dir, ".extension-*") // mode 0600: it contains a password
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return toml.NewEncoder(f).Encode(ext)
+	defer os.Remove(f.Name())
+	err = toml.NewEncoder(f).Encode(ext)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	files, err := extensionFiles(dir, ext.Extension)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, ext.Extension+".toml")
+	if err := os.Chmod(f.Name(), 0o640); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	for _, old := range files { // same extension under another file name
+		if old != path {
+			if err := os.Remove(old); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
+// DeleteExtensionFile removes every file that defines ext.
 func DeleteExtensionFile(dir, ext string) error {
-	return os.Remove(filepath.Join(dir, ext+".toml"))
+	if !ValidExtension(ext) {
+		return fmt.Errorf("invalid extension %q", ext)
+	}
+	files, err := extensionFiles(dir, ext)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return os.ErrNotExist
+	}
+	for _, f := range files {
+		if err := os.Remove(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extensionFiles(dir, ext string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".toml" || e.Name() == exampleExtension {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		var have Extension
+		_, err := toml.DecodeFile(path, &have)
+		if err == nil && have.Extension == ext || e.Name() == ext+".toml" {
+			out = append(out, path)
+		}
+	}
+	return out, nil
 }
 
 func (c *Config) TrunkByPrefix(prefix string) *TrunkConfig {
@@ -399,10 +534,10 @@ func NormalizeTrunkKeepalive(mode string) (string, error) {
 	}
 }
 
-// KeepaliveInterval returns the OPTIONS ping interval for a trunk.
+// KeepaliveInterval returns the OPTIONS ping interval for a trunk; negative is off.
 func (t *TrunkConfig) KeepaliveInterval() time.Duration {
 	sec := t.KeepaliveSeconds
-	if sec <= 0 {
+	if sec == 0 {
 		sec = 30
 	}
 	return time.Duration(sec) * time.Second

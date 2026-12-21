@@ -44,8 +44,8 @@ func (m *recordingMixer) Add(_ audiobridge.SessionLeg) error {
 }
 
 type fakeMOH struct {
-	log    *mediaEventLog
-	name   string
+	log     *mediaEventLog
+	name    string
 	stopped bool
 }
 

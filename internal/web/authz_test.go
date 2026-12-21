@@ -50,7 +50,7 @@ func TestNormalizeRole(t *testing.T) {
 	if NormalizeRole("ADMIN") != RoleAdmin {
 		t.Fatal("admin role")
 	}
-	if NormalizeRole("bogus") != RoleAdmin {
+	if NormalizeRole("") != RoleAdmin {
 		t.Fatal("default admin")
 	}
 }
@@ -90,7 +90,7 @@ func TestViewOnlyHidesUsersNav(t *testing.T) {
 func TestAdminUsersFormHasRoleDropdown(t *testing.T) {
 	s, _, _ := testWebServer(t)
 	cfg := &config.Config{Web: config.WebConfig{SessionSecret: "secret"}}
-	s.cfg = cfg
+	s.cfg.Store(cfg)
 	cookie := loginAs(t, s, "admin")
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)

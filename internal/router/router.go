@@ -23,6 +23,30 @@ const (
 	KindDNDDeactivate
 )
 
+var kindNames = [...]string{
+	KindUnknown:       "unknown",
+	KindExtension:     "extension",
+	KindHunt:          "hunt",
+	KindConference:    "conference",
+	KindPaging:        "paging",
+	KindTrunk:         "trunk",
+	KindRedial:        "redial",
+	KindCallReturn:    "call-return",
+	KindTransfer:      "transfer",
+	KindPark:          "park",
+	KindParkRetrieve:  "park-retrieve",
+	KindDNDActivate:   "dnd-on",
+	KindDNDDeactivate: "dnd-off",
+}
+
+// String names the kind for logs.
+func (k Kind) String() string {
+	if k >= 0 && int(k) < len(kindNames) {
+		return kindNames[k]
+	}
+	return "kind(" + strconv.Itoa(int(k)) + ")"
+}
+
 type Route struct {
 	Kind   Kind
 	Target string
@@ -87,7 +111,7 @@ func RouteDial(dial string, fc FeatureCodes) Route {
 		if n, err := strconv.Atoi(code); err == nil && n >= 80 && n <= 99 {
 			return Route{Kind: KindPaging, Target: code}
 		}
-		return Route{Kind: KindPaging, Target: code}
+		return Route{Kind: KindUnknown, Target: dial}
 	}
 
 	if len(dial) >= 2 {

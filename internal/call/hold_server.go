@@ -3,6 +3,7 @@ package call
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/sappsys/VoIP_Server/internal/media/audiobridge"
 )
@@ -30,32 +31,35 @@ func (ac *ActiveCall) setBridgeStop(stop func() error, stats *audiobridge.RelayS
 }
 
 // HoldRemoteWithMOH stops the bridge and plays hold music to the party that is not
-// the holder (attended transfer arming, park, etc.).
+// the holder (attended transfer arming, park, etc.). Nothing changes if the holder's
+// phone already holds the call: the other party is hearing music then.
 func (ac *ActiveCall) HoldRemoteWithMOH(ctx context.Context, holderExt, mohDir string, log *slog.Logger) {
 	if ac == nil {
 		return
 	}
+	ac.waitHoldSettled(3 * time.Second)
 	ac.holdMu.Lock()
 	defer ac.holdMu.Unlock()
+	if ac.HoldActive && ac.HolderExt == holderExt && ac.holdPlayer != nil {
+		return
+	}
 
 	ac.stopBridgeLocked()
 	ac.stopHoldPlaybackLocked()
-
-	if mohDir == "" {
-		ac.HoldActive = true
-		ac.HolderExt = holderExt
-		return
-	}
 
 	holdCtx, cancel := context.WithCancel(ctx)
 	ac.holdCancel = cancel
 	player := &holdPlayer{}
 	ac.holdPlayer = player
 
-	if holderExt == ac.CallerExt && ac.Out != nil {
-		player.goMOH(holdCtx, ac.Out.Context(), mohDir, log, ac.Out, ac.Out.PlaybackControlCreate)
-	} else if holderExt == ac.CalleeExt && ac.In != nil {
-		player.goMOH(holdCtx, ac.In.Context(), mohDir, log, ac.In, ac.In.PlaybackControlCreate)
+	held := ac.In
+	if holderExt == ac.CallerExt {
+		held = ac.Out
+	}
+	if held != nil {
+		startSessionMediaRTP(held)
+		resetDialogLegRTP(held)
+		player.goMOH(holdCtx, dialogContext(held), mohDir, log, held, mohPlaybackCreate(held))
 	}
 
 	ac.HoldActive = true

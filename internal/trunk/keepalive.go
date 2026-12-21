@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -16,6 +17,12 @@ import (
 )
 
 const trunkPingTimeout = 5 * time.Second
+
+// running is a keepalive loop and the settings it was started with.
+type running struct {
+	cancel context.CancelFunc
+	trunk  config.TrunkConfig
+}
 
 // RunBackground starts per-trunk OPTIONS and REGISTER keepalive loops.
 // OPTIONS use the same bound SIP socket as outbound calls so NAT mappings stay open.
@@ -79,7 +86,7 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 	if ua == nil {
 		return
 	}
-	active := make(map[int]context.CancelFunc)
+	active := make(map[int]running)
 	var mu sync.Mutex
 
 	reconcile := func() {
@@ -98,7 +105,7 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 		want := map[int]config.TrunkConfig{}
 		for _, t := range cfg.EnabledTrunks() {
 			mode, err := config.NormalizeTrunkKeepalive(t.Keepalive)
-			if err != nil || mode != "options" {
+			if err != nil || mode != "options" || t.KeepaliveInterval() < 0 {
 				continue
 			}
 			want[t.ID] = t
@@ -106,9 +113,9 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 
 		mu.Lock()
 		defer mu.Unlock()
-		for id, cancel := range active {
-			if _, ok := want[id]; !ok {
-				cancel()
+		for id, r := range active {
+			if t, ok := want[id]; !ok || !reflect.DeepEqual(t, r.trunk) {
+				r.cancel()
 				delete(active, id)
 			}
 		}
@@ -117,7 +124,7 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 				continue
 			}
 			trunkCtx, cancel := context.WithCancel(ctx)
-			active[id] = cancel
+			active[id] = running{cancel, t}
 			go h.maintainTrunkOptions(trunkCtx, client, t)
 		}
 	}
@@ -129,8 +136,8 @@ func (h *Handler) runOptionsSupervisor(ctx context.Context, ua *sipgo.UserAgent)
 		select {
 		case <-ctx.Done():
 			mu.Lock()
-			for _, cancel := range active {
-				cancel()
+			for _, r := range active {
+				r.cancel()
 			}
 			mu.Unlock()
 			return
@@ -248,7 +255,7 @@ func (h *Handler) runRegisterSupervisor(ctx context.Context, dg *diago.Diago) {
 	if dg == nil {
 		return
 	}
-	active := make(map[int]context.CancelFunc)
+	active := make(map[int]running)
 	var mu sync.Mutex
 
 	reconcile := func() {
@@ -267,9 +274,9 @@ func (h *Handler) runRegisterSupervisor(ctx context.Context, dg *diago.Diago) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		for id, cancel := range active {
-			if _, ok := want[id]; !ok {
-				cancel()
+		for id, r := range active {
+			if t, ok := want[id]; !ok || !reflect.DeepEqual(t, r.trunk) {
+				r.cancel()
 				delete(active, id)
 			}
 		}
@@ -278,7 +285,7 @@ func (h *Handler) runRegisterSupervisor(ctx context.Context, dg *diago.Diago) {
 				continue
 			}
 			trunkCtx, cancel := context.WithCancel(ctx)
-			active[id] = cancel
+			active[id] = running{cancel, t}
 			go h.maintainTrunkRegister(trunkCtx, dg, t)
 		}
 	}
@@ -290,8 +297,8 @@ func (h *Handler) runRegisterSupervisor(ctx context.Context, dg *diago.Diago) {
 		select {
 		case <-ctx.Done():
 			mu.Lock()
-			for _, cancel := range active {
-				cancel()
+			for _, r := range active {
+				r.cancel()
 			}
 			mu.Unlock()
 			return
@@ -321,7 +328,7 @@ func (h *Handler) maintainTrunkRegister(ctx context.Context, dg *diago.Diago, t 
 		if h.Log != nil {
 			h.Log.Warn("trunk register keepalive failed", "trunk", current.Name, "server", current.Server, "error", err)
 		}
-		retry := current.KeepaliveInterval()
+		retry := max(current.KeepaliveInterval(), 10*time.Second)
 		select {
 		case <-ctx.Done():
 			return
@@ -333,6 +340,7 @@ func (h *Handler) maintainTrunkRegister(ctx context.Context, dg *diago.Diago, t 
 func (h *Handler) registerSession(ctx context.Context, dg *diago.Diago, t config.TrunkConfig) error {
 	recipient := parseTrunkURI(t.Server, t.Username)
 	if t.Transport != "" {
+		recipient.UriParams = sip.NewParams()
 		recipient.UriParams.Add("transport", t.Transport)
 	}
 	expiry := t.RegisterExpiry()

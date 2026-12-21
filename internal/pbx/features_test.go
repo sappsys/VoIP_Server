@@ -25,22 +25,6 @@ func TestHandleTransferSetsReady(t *testing.T) {
 	}
 }
 
-func TestHandleParkCreatesSlot(t *testing.T) {
-	srv, _, _ := newTestServerLight(t)
-	ac := &call.ActiveCall{
-		CallerExt: "101", CalleeExt: "102",
-		In: testInviteDialog("park-active", "101", "102"),
-	}
-	srv.registry.Register(ac)
-
-	heldIn, heldOut := ac.StealHeldLeg("101")
-	srv.park.Park("101", heldIn, heldOut, nil)
-
-	if !srv.park.Has("101") {
-		t.Fatal("expected park slot 101")
-	}
-}
-
 func TestHandleParkRetrieveEmptySlot(t *testing.T) {
 	srv, _, _ := newTestServerLight(t)
 	if pc := srv.park.Retrieve("101"); pc != nil {

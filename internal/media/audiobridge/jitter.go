@@ -4,58 +4,53 @@ import (
 	"sync"
 )
 
-// minPCMSamples is 20 ms of 16-bit mono audio at 8 kHz (one frame).
-const minPCMSamples = 160
+const (
+	// minPCMSamples is 20 ms of audio at 8 kHz (one frame).
+	minPCMSamples = 160
+	// jitterPrefill is collected before playout starts. Two frames absorb packets
+	// that arrive up to 20 ms late.
+	jitterPrefill = 2 * minPCMSamples
+	// jitterMax bounds the delay when the phone's clock runs faster than ours or a
+	// burst arrives; older audio is dropped.
+	jitterMax = 6 * minPCMSamples
+)
 
-// pcmJitterBuffer holds decoded PCM until one frame is available.
+// pcmJitterBuffer holds decoded PCM between the phone's packet rate and the
+// conference clock.
 type pcmJitterBuffer struct {
-	mu     sync.Mutex
-	buf    []int16
-	ready  bool
-	closed bool
+	mu    sync.Mutex
+	buf   []int16
+	ready bool
 }
 
 func newPCMJitterBuffer() *pcmJitterBuffer {
-	return &pcmJitterBuffer{buf: make([]int16, 0, minPCMSamples*4)}
+	return &pcmJitterBuffer{buf: make([]int16, 0, jitterMax)}
 }
 
 func (j *pcmJitterBuffer) push(samples []int16) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed {
-		return
-	}
 	j.buf = append(j.buf, samples...)
-	if !j.ready && len(j.buf) >= minPCMSamples {
+	if len(j.buf) > jitterMax {
+		j.buf = append(j.buf[:0], j.buf[len(j.buf)-jitterPrefill:]...)
+	}
+	if len(j.buf) >= jitterPrefill {
 		j.ready = true
 	}
 }
 
+// popFrame returns the next frame, or nil while the buffer is (re)filling.
 func (j *pcmJitterBuffer) popFrame(frameSamples int) []int16 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed || !j.ready || len(j.buf) < frameSamples {
+	if !j.ready {
 		return nil
 	}
-	out := make([]int16, frameSamples)
-	copy(out, j.buf[:frameSamples])
-	j.buf = j.buf[frameSamples:]
-	return out
-}
-
-func (j *pcmJitterBuffer) close() {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.closed = true
-}
-
-func (j *pcmJitterBuffer) drain() []int16 {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if len(j.buf) == 0 {
+	if len(j.buf) < frameSamples {
+		j.ready = false
 		return nil
 	}
-	out := append([]int16(nil), j.buf...)
-	j.buf = j.buf[:0]
+	out := append([]int16(nil), j.buf[:frameSamples]...)
+	j.buf = append(j.buf[:0], j.buf[frameSamples:]...)
 	return out
 }

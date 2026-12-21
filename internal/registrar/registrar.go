@@ -3,7 +3,9 @@ package registrar
 import (
 	"context"
 	"log/slog"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,7 +19,15 @@ type Binding struct {
 	Expires time.Time
 	// granted is the server-accepted registration lifetime (used to refresh on OPTIONS).
 	granted time.Duration
+	// source is the address the REGISTER came from.
+	source string
+	// missed counts consecutive unanswered keepalives.
+	missed int
 }
+
+// unreachable reports that the phone has stopped answering, typically because it
+// moved to another address and registered again from there.
+func (b Binding) unreachable() bool { return b.missed >= 2 }
 
 type Registrar struct {
 	realm               string
@@ -31,6 +41,12 @@ type Registrar struct {
 	preserveContactHost bool
 	optionsKeepalive    time.Duration
 	onBindingChange     func(extension string)
+	onRefresh           func(extension string)
+	store               BindingStore
+	saveMu              sync.Mutex
+	bgMu                sync.Mutex     // guards closed and bg.Add
+	bg                  sync.WaitGroup // REGISTER follow-ups still running
+	closed              bool
 }
 
 func New(realm string, srv config.ServerConfig, exts map[string]*config.Extension, log *slog.Logger) *Registrar {
@@ -46,7 +62,7 @@ func New(realm string, srv config.ServerConfig, exts map[string]*config.Extensio
 		maxExpiry = 3600 * time.Second
 	}
 	keepalive := time.Duration(srv.OptionsKeepaliveSeconds) * time.Second
-	if srv.OptionsKeepaliveSeconds <= 0 {
+	if srv.OptionsKeepaliveSeconds == 0 { // negative disables keepalives
 		keepalive = 30 * time.Second
 	}
 	return &Registrar{
@@ -69,12 +85,35 @@ func (r *Registrar) UpdateExtensions(exts map[string]*config.Extension) {
 }
 
 func (r *Registrar) Attach(server *sipgo.Server) {
-	server.OnRegister(r.handleRegister)
-	server.OnOptions(r.handleOptions)
+	server.OnRegister(Guard(r.log, r.handleRegister))
+	server.OnOptions(Guard(r.log, r.handleOptions))
 }
 
+// Guard keeps a malformed request from taking the whole PBX down with it.
+func Guard(log *slog.Logger, h sipgo.RequestHandler) sipgo.RequestHandler {
+	return func(req *sip.Request, tx sip.ServerTransaction) {
+		defer func() {
+			p := recover()
+			if p == nil {
+				return
+			}
+			log.Error("recovered from panic in SIP handler", "method", req.Method, "source", req.Source(),
+				"panic", p, "stack", string(debug.Stack()))
+			_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Internal Server Error", nil))
+		}()
+		h(req, tx)
+	}
+}
+
+// SetOnBindingChange registers fn to run when an extension gains, moves or loses
+// its registration. Set callbacks before the server starts.
 func (r *Registrar) SetOnBindingChange(fn func(extension string)) {
 	r.onBindingChange = fn
+}
+
+// SetOnRefresh registers fn to run after every successful REGISTER.
+func (r *Registrar) SetOnRefresh(fn func(extension string)) {
+	r.onRefresh = fn
 }
 
 // RunBackground starts registration maintenance (OPTIONS keepalive and expiry GC).
@@ -126,9 +165,10 @@ func (r *Registrar) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 
 	var stored sip.ContactHeader
 	grantedSec := 0
+	changed := false
 
 	if expiry == 0 || isWildcardContact(*contact) {
-		r.removeBinding(user, *contact, source)
+		changed = r.removeBinding(user, *contact, source)
 		r.log.Info("register removed", "user", user, "contact", contact.Address.String(), "source", source)
 	} else {
 		if expiry < r.minExpiry {
@@ -147,15 +187,31 @@ func (r *Registrar) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 		}
 		stored = rewriteContactForNAT(*contact.Clone(), source, r.preserveContactHost)
 		grantedSec = int(expiry.Seconds())
-		r.addBinding(user, source, Binding{
+		changed = r.addBinding(user, source, Binding{
 			Contact: stored,
 			Expires: time.Now().Add(expiry),
 			granted: expiry,
+			source:  source,
 		})
 		r.log.Info("register ok", "user", user, "contact", stored.Address.String(), "expires_sec", grantedSec, "source", source)
 	}
 
+	// Answer first: the callbacks send requests to the phone, which must not delay
+	// or overtake its 200 OK.
 	_ = tx.Respond(buildRegisterOK(req, stored, grantedSec))
+	if !r.beginBackground() {
+		return // shutting down
+	}
+	go func() {
+		defer r.bg.Done()
+		if changed {
+			r.save()
+			r.fireBindingChange(user)
+		}
+		if grantedSec > 0 && r.onRefresh != nil {
+			r.onRefresh(user)
+		}
+	}()
 }
 
 func (r *Registrar) handleOptions(req *sip.Request, tx sip.ServerTransaction) {
@@ -185,6 +241,12 @@ func (r *Registrar) handleOptions(req *sip.Request, tx sip.ServerTransaction) {
 
 func (r *Registrar) parseRequestedExpiry(req *sip.Request) time.Duration {
 	expiry := 3600 * time.Second
+	if h := req.GetHeader("Expires"); h != nil {
+		if sec, err := strconv.Atoi(h.Value()); err == nil && sec >= 0 {
+			expiry = time.Duration(sec) * time.Second
+		}
+	}
+	// The Contact parameter takes precedence (RFC 3261 10.2.1.1).
 	if contact := req.Contact(); contact != nil && contact.Params != nil {
 		if v, ok := contact.Params.Get("expires"); ok {
 			if sec, err := strconv.Atoi(v); err == nil && sec >= 0 {
@@ -192,20 +254,23 @@ func (r *Registrar) parseRequestedExpiry(req *sip.Request) time.Duration {
 			}
 		}
 	}
-	if h := req.GetHeader("Expires"); h != nil {
-		if sec, err := strconv.Atoi(h.Value()); err == nil && sec >= 0 {
-			expiry = time.Duration(sec) * time.Second
-		}
-	}
 	return expiry
 }
 
-func (r *Registrar) addBinding(user, source string, b Binding) {
+// addBinding stores b as the latest binding of user. It reports whether that
+// changed anything, i.e. it was not a refresh.
+func (r *Registrar) addBinding(user, source string, b Binding) (changed bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed = true
+	now := time.Now()
 	dest, _ := bindingDestFromContact(user, b.Contact)
 	list := r.bindings[user]
 	out := make([]Binding, 0, len(list)+1)
 	for _, existing := range list {
+		if contactKey(existing.Contact.Address) == contactKey(b.Contact.Address) && existing.Expires.After(now) && !existing.unreachable() {
+			changed = false
+		}
 		if contactMatchesStored(user, existing.Contact, b.Contact, source, r.preserveContactHost) {
 			continue
 		}
@@ -215,22 +280,19 @@ func (r *Registrar) addBinding(user, source string, b Binding) {
 		}
 		out = append(out, existing)
 	}
-	out = append(out, b)
-	r.bindings[user] = out
-	r.mu.Unlock()
-	r.fireBindingChange(user)
+	r.bindings[user] = append(out, b)
+	return changed
 }
 
-func (r *Registrar) removeBinding(user string, contact sip.ContactHeader, source string) {
+func (r *Registrar) removeBinding(user string, contact sip.ContactHeader, source string) (changed bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.bindings[user]
 	if isWildcardContact(contact) {
 		delete(r.bindings, user)
-		r.mu.Unlock()
-		r.fireBindingChange(user)
-		return
+		return len(list) > 0
 	}
-	list := r.bindings[user]
-	out := list[:0]
+	out := make([]Binding, 0, len(list)) // snapshots share the old array
 	for _, b := range list {
 		if contactMatchesStored(user, b.Contact, contact, source, r.preserveContactHost) {
 			continue
@@ -242,8 +304,7 @@ func (r *Registrar) removeBinding(user string, contact sip.ContactHeader, source
 	} else {
 		r.bindings[user] = out
 	}
-	r.mu.Unlock()
-	r.fireBindingChange(user)
+	return len(out) != len(list)
 }
 
 func (r *Registrar) fireBindingChange(user string) {
@@ -268,6 +329,7 @@ func (r *Registrar) touchBinding(user string, contact sip.ContactHeader, source 
 			refresh = r.maxExpiry
 		}
 		list[i].Expires = time.Now().Add(refresh)
+		list[i].missed = 0
 		if !r.preserveContactHost && source != "" {
 			list[i].Contact = rewriteContactForNAT(contact, source, false)
 		}
@@ -336,6 +398,7 @@ func (r *Registrar) RegisterForTest(ext string, uri sip.Uri) {
 		Expires: time.Now().Add(24 * time.Hour),
 		granted: 24 * time.Hour,
 	})
+	r.fireBindingChange(ext)
 }
 
 func (r *Registrar) registeredExtensionsLocked(now time.Time) []string {
@@ -363,6 +426,10 @@ func (r *Registrar) runExpiryGC(ctx context.Context) {
 			if removed > 0 {
 				r.log.Debug("registration gc", "removed_bindings", removed)
 			}
+			if r.beginBackground() {
+				r.save()
+				r.bg.Done()
+			}
 		}
 	}
 }
@@ -373,7 +440,7 @@ func (r *Registrar) pruneExpired() int {
 	removed := 0
 	changed := make(map[string]struct{})
 	for user, list := range r.bindings {
-		out := list[:0]
+		out := make([]Binding, 0, len(list))
 		for _, b := range list {
 			if b.Expires.After(now) {
 				out = append(out, b)
@@ -409,39 +476,66 @@ func (r *Registrar) runOptionsKeepalive(ctx context.Context, client *sipgo.Clien
 	}
 }
 
+const (
+	keepaliveTimeout  = 5 * time.Second
+	keepaliveParallel = 16
+)
+
+// sendOptionsKeepalive pings every binding. Phones are pinged in parallel: one that
+// is switched off must not delay the NAT refresh of all others by its timeout.
 func (r *Registrar) sendOptionsKeepalive(ctx context.Context, client *sipgo.Client) {
 	snapshot := r.snapshotBindings()
 	if len(snapshot) == 0 {
 		return
 	}
 	r.log.Debug("options keepalive cycle", "bindings", len(snapshot))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, keepaliveParallel)
 	for ext, list := range snapshot {
 		for _, b := range list {
-			uri := b.Contact.Address
-			req := sip.NewRequest(sip.OPTIONS, uri)
-			req.SetDestination(uri.HostPort())
-			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			tx, err := client.TransactionRequest(pingCtx, req)
-			cancel()
-			if err != nil {
-				r.log.Debug("options keepalive failed", "extension", ext, "uri", uri.String(), "error", err)
-				continue
-			}
-			select {
-			case res := <-tx.Responses():
-				if res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
-					r.touchBinding(ext, b.Contact, uri.HostPort())
-					r.log.Debug("options keepalive ok", "extension", ext, "uri", uri.String(), "status", res.StatusCode)
-				} else {
-					code := 0
-					if res != nil {
-						code = res.StatusCode
-					}
-					r.log.Debug("options keepalive bad status", "extension", ext, "uri", uri.String(), "status", code)
-				}
-			case <-time.After(5 * time.Second):
-				r.log.Debug("options keepalive timeout", "extension", ext, "uri", uri.String())
-			}
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				r.pingBinding(ctx, client, ext, b)
+			}()
+		}
+	}
+	wg.Wait()
+}
+
+func (r *Registrar) pingBinding(ctx context.Context, client *sipgo.Client, ext string, b Binding) {
+	uri, dest, transport := bindingToDialTarget(ext, b)
+	req := sip.NewRequest(sip.OPTIONS, uri)
+	req.SetDestination(dest)
+	if transport != "" {
+		req.SetTransport(strings.ToUpper(transport))
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, keepaliveTimeout)
+	defer cancel()
+	res, err := client.Do(pingCtx, req)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		r.log.Debug("options keepalive failed", "extension", ext, "uri", uri.String(), "error", err)
+		r.missKeepalive(ext, b)
+		return
+	}
+	// Any answer proves the phone is there, but only 2xx extends the registration.
+	if res.IsSuccess() {
+		r.touchBinding(ext, b.Contact, dest)
+	}
+	r.log.Debug("options keepalive answered", "extension", ext, "uri", uri.String(), "status", res.StatusCode)
+}
+
+func (r *Registrar) missKeepalive(ext string, b Binding) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, cur := range r.bindings[ext] {
+		if contactKey(cur.Contact.Address) == contactKey(b.Contact.Address) {
+			r.bindings[ext][i].missed++
 		}
 	}
 }
@@ -464,4 +558,3 @@ func (r *Registrar) snapshotBindings() map[string][]Binding {
 	}
 	return out
 }
-

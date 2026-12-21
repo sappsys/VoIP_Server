@@ -23,17 +23,18 @@ type StateResolver func(ext string) State
 
 // Handler implements SIP SUBSCRIBE/NOTIFY presence (RFC 3856 / RFC 3265).
 type Handler struct {
-	reg      *registrar.Registrar
-	mu       sync.RWMutex
-	exts     map[string]*config.Extension
-	features router.FeatureCodes
-	domain   string
-	resolve  StateResolver
-	subs          *SubscriptionStore
-	client        *sipgo.Client
-	notifyClient  *sipgo.Client
-	notifyUA      *sipgo.UserAgent
-	log           *slog.Logger
+	reg          *registrar.Registrar
+	mu           sync.RWMutex
+	exts         map[string]*config.Extension
+	features     router.FeatureCodes
+	domain       string
+	port         int // SIP port advertised in Contact
+	resolve      StateResolver
+	subs         *SubscriptionStore
+	client       *sipgo.Client
+	notifyClient *sipgo.Client
+	notifyUA     *sipgo.UserAgent
+	log          *slog.Logger
 }
 
 func New(reg *registrar.Registrar, exts map[string]*config.Extension, features router.FeatureCodes, domain string, log *slog.Logger) *Handler {
@@ -54,7 +55,14 @@ func New(reg *registrar.Registrar, exts map[string]*config.Extension, features r
 }
 
 func (h *Handler) Attach(server *sipgo.Server) {
-	server.OnSubscribe(h.handleSubscribe)
+	server.OnSubscribe(registrar.Guard(h.log, h.handleSubscribe))
+}
+
+// SetContactPort sets the SIP port watchers send their refreshes to.
+func (h *Handler) SetContactPort(port int) { h.port = port }
+
+func (h *Handler) contact(user string) *sip.ContactHeader {
+	return &sip.ContactHeader{Address: sip.Uri{Scheme: "sip", User: user, Host: h.domain, Port: h.port}}
 }
 
 func (h *Handler) SetClient(client *sipgo.Client) {
@@ -116,9 +124,11 @@ func (h *Handler) RunBackground(ctx context.Context) {
 	}
 }
 
+// NotifyExtension sends the current state of ext to everyone watching it. It does
+// not wait for the watchers: one that is offline must not delay the others.
 func (h *Handler) NotifyExtension(ext string) {
 	for _, sub := range h.subs.ForWatched(ext) {
-		h.notifySubscription(sub, h.stateFor(ext), "active", time.Until(sub.Expires))
+		go h.notifySubscription(sub, "active")
 	}
 }
 
@@ -181,13 +191,23 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 
-	if expiry == 0 {
-		if sub := h.subs.Remove(callID, fromTag); sub != nil {
-			h.notifySubscription(sub, h.stateFor(watched), "terminated;reason=deactivated", 0)
+	if to := req.To(); to != nil && to.Params != nil {
+		// A refresh of a subscription lost in a restart: the phone has to start over.
+		if tag, ok := to.Params.Get("tag"); ok && tag != "" && !h.subs.Has(callID, fromTag) {
+			_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusCallTransactionDoesNotExists, "Subscription Does Not Exist", nil))
+			return
 		}
+	}
+
+	if expiry == 0 {
+		sub := h.subs.Remove(callID, fromTag)
 		res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 		res.AppendHeader(sip.NewHeader("Expires", "0"))
+		res.AppendHeader(h.contact(watched))
 		_ = tx.Respond(res)
+		if sub != nil {
+			h.notifySubscription(sub, "terminated;reason=timeout")
+		}
 		return
 	}
 	if expiry > defaultMaxExpiry {
@@ -207,11 +227,10 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 	if notifyDest == "" {
 		notifyDest = contact.Address.HostPort()
 	}
-	localToTag := sip.GenerateTagN(16)
 	sub := &Subscription{
 		CallID:        callID,
 		WatcherFrom:   fromTag,
-		LocalToTag:    localToTag,
+		LocalToTag:    sip.GenerateTagN(16),
 		Watcher:       watcher,
 		Watched:       watched,
 		Event:         "presence",
@@ -226,15 +245,16 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 		if to.Params == nil {
 			to.Params = sip.NewParams()
 		}
-		to.Params.Add("tag", localToTag)
+		to.Params.Add("tag", sub.LocalToTag)
 	}
 	res.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(int(expiry.Seconds()))))
+	res.AppendHeader(h.contact(watched))
 	_ = tx.Respond(res)
 
-	h.notifySubscription(sub, h.stateFor(watched), "active", expiry)
+	h.notifySubscription(sub, "active")
 }
 
-func (h *Handler) notifySubscription(sub *Subscription, state State, subState string, expiresIn time.Duration) {
+func (h *Handler) notifySubscription(sub *Subscription, subState string) {
 	client := h.notifyClient
 	if client == nil {
 		client = h.client
@@ -243,7 +263,10 @@ func (h *Handler) notifySubscription(sub *Subscription, state State, subState st
 		return
 	}
 
-	sub.CSeq++
+	sub.sending.Lock()
+	defer sub.sending.Unlock()
+	state := h.stateFor(sub.Watched) // read last, so the final NOTIFY is never stale
+	expiresIn := time.Until(sub.Expires)
 	recipient := sub.NotifyContact
 	dest := sub.NotifyDest
 	if uri, dialDest, _, ok := h.reg.DialTarget(sub.Watcher); ok {
@@ -266,7 +289,8 @@ func (h *Handler) notifySubscription(sub *Subscription, state State, subState st
 	req.AppendHeader(from)
 	req.AppendHeader(to)
 	req.AppendHeader(sip.NewHeader("Call-ID", sub.CallID))
-	req.AppendHeader(&sip.CSeqHeader{SeqNo: sub.CSeq, MethodName: sip.NOTIFY})
+	req.AppendHeader(&sip.CSeqHeader{SeqNo: sub.cseq.Add(1), MethodName: sip.NOTIFY})
+	req.AppendHeader(h.contact(sub.Watched))
 	req.AppendHeader(sip.NewHeader("Event", sub.Event))
 	if expiresIn > 0 && strings.HasPrefix(subState, "active") {
 		subState = fmt.Sprintf("active;expires=%d", int(expiresIn.Seconds()))
@@ -278,8 +302,13 @@ func (h *Handler) notifySubscription(sub *Subscription, state State, subState st
 
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()
-	if _, err := client.Do(ctx, req); err != nil {
+	res, err := client.Do(ctx, req)
+	if err != nil {
 		h.log.Debug("presence notify failed", "watcher", sub.Watcher, "watched", sub.Watched, "error", err)
+		return
+	}
+	if res.StatusCode == sip.StatusCallTransactionDoesNotExists {
+		h.subs.Remove(sub.CallID, sub.WatcherFrom) // the phone has forgotten about it
 		return
 	}
 	h.log.Debug("presence notify ok", "watcher", sub.Watcher, "watched", sub.Watched, "basic", state.Basic)

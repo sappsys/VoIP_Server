@@ -6,17 +6,17 @@ import (
 	"time"
 
 	"github.com/emiago/diago"
-	"github.com/emiago/diago/media/sdp"
 	diagomedia "github.com/emiago/diago/media"
+	"github.com/emiago/diago/media/sdp"
 	"github.com/sappsys/VoIP_Server/internal/media/tones"
 )
 
 const (
-	holderMediaSettleDelay   = 300 * time.Millisecond
-	holderMediaRetries       = 8
-	heldPartyMOHReinviteMax  = 3
-	holderMediaPollDelay     = 50 * time.Millisecond
-	holderMediaPolls         = 20
+	holderMediaSettleDelay  = 300 * time.Millisecond
+	holderMediaRetries      = 8
+	heldPartyMOHReinviteMax = 3
+	holderMediaPollDelay    = 50 * time.Millisecond
+	holderMediaPolls        = 20
 )
 
 // waitForMediaDirection polls until the session negotiates the wanted SDP direction.
@@ -138,7 +138,7 @@ func (h *holdController) enableHolderSendMedia(ctx context.Context, holderIsCall
 	if ms != nil {
 		mode := negotiatedMediaDirection(ms)
 		if !phoneHold && mode == sdp.ModeSendonly {
-			h.ac.holderLegHeld = true
+			h.ac.setHolderLegHeld()
 			if h.log != nil {
 				h.log.Info("holder media ready for dial tone", "mode", mode)
 			}
@@ -172,7 +172,7 @@ func (h *holdController) enableHolderSendMedia(ctx context.Context, holderIsCall
 				return false
 			}
 			setMediaSessionNegotiatedMode(ms, sdp.ModeSendonly)
-			h.ac.holderLegHeld = true
+			h.ac.setHolderLegHeld()
 			if h.log != nil {
 				h.log.Info("holder dial tone on phone-hold leg (no re-INVITE)",
 					"mode", negotiatedMediaDirection(ms))
@@ -215,7 +215,7 @@ func (h *holdController) enableHolderSendMedia(ctx context.Context, holderIsCall
 		phoneHold = h.ac.holderPhoneHold
 		h.ac.holdMu.Unlock()
 		if pollLegCanSendMediaLive(ctx, liveMS, phoneHold) {
-			h.ac.holderLegHeld = true
+			h.ac.setHolderLegHeld()
 			if h.log != nil {
 				h.log.Info("holder media ready for dial tone", "mode", negotiatedMediaDirection(liveMS()))
 			}
@@ -388,24 +388,23 @@ func dialogContext(d diago.DialogSession) context.Context {
 	return context.Background()
 }
 
-func mohPlaybackCreate(d diago.DialogSession) func() (diago.AudioPlaybackControl, error) {
-	if d == nil {
-		return nil
-	}
+func mohPlaybackCreate(d Leg) func() (diago.AudioPlaybackControl, error) {
 	switch s := d.(type) {
+	case nil:
+		return nil
 	case *diago.DialogServerSession:
 		if s.DialogServerSession == nil {
 			return testPlaybackControlCreate
 		}
-		return s.PlaybackControlCreate
 	case *diago.DialogClientSession:
 		if s.DialogClientSession == nil {
 			return testPlaybackControlCreate
 		}
-		return s.PlaybackControlCreate
-	default:
-		return nil
 	}
+	if m := legMedia(d); m != nil {
+		return m.PlaybackControlCreate
+	}
+	return func() (diago.AudioPlaybackControl, error) { return diago.AudioPlaybackControl{}, errNoMedia }
 }
 
 // testPlaybackControlCreate is used when dialog legs lack SIP state (unit tests).
@@ -413,4 +412,10 @@ func testPlaybackControlCreate() (diago.AudioPlaybackControl, error) {
 	return diago.NewAudioPlaybackControl(
 		diago.NewAudioPlayback(io.Discard, diagomedia.CodecAudioUlaw),
 	), nil
+}
+
+func (ac *ActiveCall) setHolderLegHeld() {
+	ac.holdMu.Lock()
+	ac.holderLegHeld = true
+	ac.holdMu.Unlock()
 }
