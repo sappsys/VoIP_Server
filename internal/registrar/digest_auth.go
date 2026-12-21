@@ -29,6 +29,9 @@ type authDecision struct {
 	outcome authOutcome
 	res     *sip.Response
 	reason  string
+	// wrongPassword: a password or name was given, and it was wrong. A missing or
+	// outdated login is normal.
+	wrongPassword bool
 }
 
 type digestChallengeEntry struct {
@@ -83,7 +86,7 @@ func (d *registerDigestAuth) authorize(req *sip.Request, realm, username, passwo
 	}
 
 	if cred.Username != "" && cred.Username != username {
-		return d.challengeOrDeny(req, realm, "username mismatch")
+		return d.wrong(req, realm, "username mismatch")
 	}
 
 	d.mu.Lock()
@@ -107,12 +110,18 @@ func (d *registerDigestAuth) authorize(req *sip.Request, realm, username, passwo
 		}
 	}
 	if cred.Response != digCred.Response {
-		return d.challengeOrDeny(req, realm, "bad credentials")
+		return d.wrong(req, realm, "bad credentials")
 	}
 
 	// Successful auth; keep nonce valid for refresh cycles.
 	d.touchNonce(cred.Nonce)
 	return authDecision{outcome: authOK, reason: "ok"}
+}
+
+func (d *registerDigestAuth) wrong(req *sip.Request, realm, reason string) authDecision {
+	dec := d.challengeOrDeny(req, realm, reason)
+	dec.wrongPassword = true
+	return dec
 }
 
 func (d *registerDigestAuth) challengeOrDeny(req *sip.Request, realm, reason string) authDecision {

@@ -47,6 +47,7 @@ type relay struct {
 	out                io.Writer
 	clock              timeline
 
+	onAudio    AudioFunc
 	onDigit    DigitFunc
 	digitTS    uint32 // RTP timestamp and event of the last digit reported
 	digitCode  byte
@@ -143,6 +144,9 @@ func (r *relay) forward(payload []byte, hdr *rtp.Header) {
 		}
 	}
 	r.stats.add(r.aToB, len(payload))
+	if r.onAudio != nil {
+		r.onAudio(r.aToB, r.fromCodec, payload)
+	}
 	if r.enc == nil {
 		_, _ = r.out.Write(payload)
 		return
@@ -313,6 +317,17 @@ func readLeg(ctx context.Context, leg SessionLeg, f func(payload []byte, hdr *rt
 // ReadLegPCM decodes the audio received on a leg to 8 kHz PCM until ctx is done or
 // the leg ends. DTMF, comfort noise and undecodable packets are left out.
 func ReadLegPCM(ctx context.Context, leg SessionLeg, f func(pcm []int16)) error {
+	return ReadLegPCMDigits(ctx, leg, f, nil)
+}
+
+// ReadLegPCMDigits is ReadLegPCM that also reports DTMF digits (RFC 4733), once per
+// key press.
+func ReadLegPCMDigits(ctx context.Context, leg SessionLeg, f func(pcm []int16), digit func(rune)) error {
+	var keys relay
+	if digit != nil {
+		keys.onDigit = func(_ bool, d rune) { digit(d) }
+	}
+	var event uint8
 	var ms *diagomedia.MediaSession
 	var codec diagomedia.Codec
 	var dec *pcmcodec.Handler
@@ -329,9 +344,12 @@ func ReadLegPCM(ctx context.Context, leg SessionLeg, f func(pcm []int16)) error 
 				}
 				dec, codec = d, c
 			}
-			ms = cur
+			ms, event = cur, eventPayloadType(cur)
 		}
 		if hdr != nil && hdr.PayloadType != codec.PayloadType {
+			if event != 0 && hdr.PayloadType == event {
+				keys.noteDigit(payload, hdr)
+			}
 			return nil
 		}
 		if pcm, err := dec.Decode(payload); err == nil && len(pcm) > 0 {

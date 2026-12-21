@@ -17,18 +17,20 @@ import (
 const DefaultMaxCallsPerExtension = 5
 
 type Config struct {
-	Server   ServerConfig   `toml:"server"`
-	NAT      NATConfig      `toml:"nat"`
-	Logging  LoggingConfig  `toml:"logging"`
-	Media    MediaConfig    `toml:"media"`
-	Limits   LimitsConfig   `toml:"limits"`
-	Web      WebConfig      `toml:"web"`
-	Database DatabaseConfig `toml:"database"`
-	Paths    PathsConfig    `toml:"paths"`
-	Features FeaturesConfig `toml:"features"`
-	Sounds   SoundsConfig   `toml:"sounds"`
-	Tones    TonesConfig    `toml:"tones"`
-	Trunks   []TrunkConfig  `toml:"trunks"`
+	Server    ServerConfig    `toml:"server"`
+	NAT       NATConfig       `toml:"nat"`
+	Logging   LoggingConfig   `toml:"logging"`
+	Media     MediaConfig     `toml:"media"`
+	Limits    LimitsConfig    `toml:"limits"`
+	Web       WebConfig       `toml:"web"`
+	Database  DatabaseConfig  `toml:"database"`
+	Paths     PathsConfig     `toml:"paths"`
+	Features  FeaturesConfig  `toml:"features"`
+	Sounds    SoundsConfig    `toml:"sounds"`
+	Tones     TonesConfig     `toml:"tones"`
+	Voicemail VoicemailConfig `toml:"voicemail"`
+	Security  SecurityConfig  `toml:"security"`
+	Trunks    []TrunkConfig   `toml:"trunks"`
 	// Users are the [[web.users]] entries (Web.Users).
 	Users []WebUser `toml:"-"`
 
@@ -132,6 +134,22 @@ type SoundsConfig struct {
 	Extension   string `toml:"extension"`    // prompt for extension digits (park retrieve)
 }
 
+// VoicemailConfig limits what callers can leave.
+type VoicemailConfig struct {
+	MaxMessageSeconds int `toml:"max_message_seconds"`
+	MaxMessages       int `toml:"max_messages"` // per mailbox
+}
+
+// SecurityConfig describes how numbers are written where the PBX is.
+type SecurityConfig struct {
+	// CountryCode, without + or 00, makes +44 20… and 0044 20… the same number as
+	// 020… when callers are blocked and outside calls are limited. The default is
+	// 44 with the UK tone plan, otherwise none.
+	CountryCode string `toml:"country_code"`
+	// EmergencyNumbers can be dialled by every extension, whatever its limits.
+	EmergencyNumbers []string `toml:"emergency_numbers"`
+}
+
 type TrunkConfig struct {
 	ID        int    `toml:"id"`
 	Name      string `toml:"name"`
@@ -195,6 +213,24 @@ type Extension struct {
 	VideoEnabled         bool   `toml:"video_enabled"`
 	Voicemail            bool   `toml:"voicemail"`
 	DND                  bool   `toml:"dnd"`
+
+	// VoicemailPIN opens the mailbox from another phone. Without one the mailbox
+	// can only be opened from the extension's own phone and in the web UI.
+	VoicemailPIN string `toml:"voicemail_pin,omitempty"`
+	// Where calls go instead: any number the PBX can dial, trunk prefix included.
+	ForwardAlways   string `toml:"forward_always,omitempty"`
+	ForwardBusy     string `toml:"forward_busy,omitempty"` // also do not disturb
+	ForwardNoAnswer string `toml:"forward_no_answer,omitempty"`
+	ForwardOffline  string `toml:"forward_offline,omitempty"` // phone not registered
+	// RingSeconds is how long the phone rings (0 = limits.ring_timeout_seconds).
+	RingSeconds int `toml:"ring_seconds,omitempty"`
+	// OutsideCalls limits calls over trunks: "" (all), "none", "only" or "except"
+	// the numbers in OutsideNumbers, which are the first digits of a number.
+	OutsideCalls   string   `toml:"outside_calls,omitempty"`
+	OutsideNumbers []string `toml:"outside_numbers,omitempty"`
+	// RecordCalls records this extension's calls: "" (only on request), "outside"
+	// (calls over trunks) or "all".
+	RecordCalls string `toml:"record_calls,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -296,10 +332,22 @@ func setDefaults(cfg *Config) {
 	if cfg.Paths.PhonebookDir == "" {
 		cfg.Paths.PhonebookDir = "phonebook"
 	}
+	if cfg.Voicemail.MaxMessageSeconds <= 0 {
+		cfg.Voicemail.MaxMessageSeconds = 180
+	}
+	if cfg.Voicemail.MaxMessages <= 0 {
+		cfg.Voicemail.MaxMessages = 100
+	}
 	setSoundDefaults(&cfg.Sounds)
 	setFeatureDefaults(&cfg.Features)
 	setNATDefaults(cfg)
 	cfg.Tones.ApplyDefaults()
+	if cfg.Security.CountryCode == "" && strings.EqualFold(cfg.Tones.Region, "uk") {
+		cfg.Security.CountryCode = "44"
+	}
+	if cfg.Security.EmergencyNumbers == nil {
+		cfg.Security.EmergencyNumbers = []string{"999", "112", "911"}
+	}
 	for i := range cfg.Trunks {
 		if cfg.Trunks[i].ID == 0 {
 			cfg.Trunks[i].ID = i + 1
@@ -338,6 +386,9 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Tones.Validate(); err != nil {
 		return err
+	}
+	if strings.Trim(c.Security.CountryCode, "0123456789") != "" {
+		return fmt.Errorf("security.country_code: digits only, without + or 00")
 	}
 	if c.Server.RegisterMaxExpiry < c.Server.RegisterMinExpiry {
 		return fmt.Errorf("server.register_max_expiry must be >= register_min_expiry")

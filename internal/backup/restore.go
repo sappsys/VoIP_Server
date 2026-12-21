@@ -146,6 +146,47 @@ func Restore(layout Layout, files map[string][]byte) error {
 		}
 	}
 
+	if manifest.IncludeGreetings {
+		return restoreAudio(layout, files, manifest.IncludeVoicemail)
+	}
+	return nil
+}
+
+// restoreAudio puts greetings back, and the messages if they are in the backup.
+func restoreAudio(layout Layout, files map[string][]byte, messages bool) error {
+	old, err := filepath.Glob(filepath.Join(layout.Audio.VoicemailRoot(), "*", "*.wav"))
+	if err != nil {
+		return err
+	}
+	for _, path := range old {
+		if messages || filepath.Base(path) == greetingFile {
+			_ = os.Remove(path)
+		}
+	}
+	if err := cleanDir(layout.Audio.MenuRoot(), ".wav"); err != nil {
+		return err
+	}
+	for path, data := range files {
+		parts := strings.Split(path, "/")
+		if !strings.HasSuffix(path, ".wav") {
+			continue
+		}
+		var dest string
+		switch {
+		case len(parts) == 3 && parts[0] == voicemailRel:
+			dest = layout.Audio.Message(parts[1], parts[2])
+		case len(parts) == 2 && parts[0] == menusRel:
+			dest = filepath.Join(layout.Audio.MenuRoot(), parts[1])
+		default:
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dest, data, 0o600); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

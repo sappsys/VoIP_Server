@@ -28,6 +28,9 @@ type BridgePair struct {
 	// bridge's media goroutine: anything that stops the bridge (park, transfer)
 	// must be started on another goroutine.
 	InCallDigits func(ac *ActiveCall, byCaller bool, digits string) bool
+	// OnAnswered, when set, runs when both parties are there but cannot hear each
+	// other yet: the place for an announcement. OnEnded runs when the call is over.
+	OnAnswered, OnEnded func(ac *ActiveCall)
 
 	tonesMu sync.RWMutex
 }
@@ -69,7 +72,16 @@ type ConnectOpts struct {
 	Advertise          diago.AdvertisedAddress // where the called side reaches us, if not ExternalIP
 	DialTimeoutSeconds int                     // how long a phone may not respond at all (0 = 15s)
 	RingTimeoutSeconds int                     // ringback duration before busy (0 = 30s)
+	// KeepCaller leaves the caller waiting if the callee does not answer, for the
+	// PBX to try something else. Connect then returns a *NotAnsweredError.
+	KeepCaller bool
 }
+
+// NotAnsweredError is why a callee was not reached.
+type NotAnsweredError struct{ Err error }
+
+func (e *NotAnsweredError) Error() string { return "not answered: " + e.Err.Error() }
+func (e *NotAnsweredError) Unwrap() error { return e.Err }
 
 // Connect dials the callee, answers the caller, optionally relays video, and
 // bridges audio until either leg hangs up. Registers the call in Registry for
@@ -106,6 +118,9 @@ func (b *BridgePair) Connect(ctx context.Context, dg Dialer, in *diago.DialogSer
 		}
 		if b.Log != nil {
 			b.Log.Warn("outbound invite failed", "uri", outURI.String(), "dest", opts.DialDestination, "error", err)
+		}
+		if opts.KeepCaller {
+			return &NotAnsweredError{err}
 		}
 		PlayBusyThenHangup(ctx, in, b.TonesProfile(), b.Log)
 		return err
@@ -180,6 +195,13 @@ func (b *BridgePair) runCall(ctx context.Context, ac *ActiveCall, hc *holdContro
 	}
 	if b.Calls != nil {
 		b.Calls.Reassign(ac.SessionID, ac.CallerExt, ac.CalleeExt)
+	}
+
+	if b.OnEnded != nil {
+		defer b.OnEnded(ac)
+	}
+	if b.OnAnswered != nil {
+		b.OnAnswered(ac)
 	}
 
 	stopBridge, stats, err := b.startControllableBridge(ac, ac.In, ac.Out)

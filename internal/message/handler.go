@@ -2,6 +2,7 @@ package message
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -251,6 +252,19 @@ func (h *Handler) OnRecipientOnline(ext string) {
 	if n > 0 {
 		h.log.Info("offline messages delivered", "extension", ext, "count", n)
 	}
+}
+
+// SendText sends a message of the PBX itself to an extension, now or when its phone
+// registers.
+func (h *Handler) SendText(from, to, text string) error {
+	if h.store == nil {
+		return errors.New("no store for messages")
+	}
+	if err := h.store.EnqueueOfflineMessage(to, from, "text/plain", []byte(text)); err != nil {
+		return err
+	}
+	h.OnRecipientOnline(to)
+	return nil
 }
 
 // DeliverPending relays stored messages to a now-online extension.

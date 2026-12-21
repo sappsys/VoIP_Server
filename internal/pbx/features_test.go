@@ -39,7 +39,7 @@ func TestBridgeToExtensionDNDNoDial(t *testing.T) {
 
 	in := testInviteDialog("dnd-call", "101", "103")
 	opts := srv.connectOpts("101", "103")
-	_ = srv.bridgeToExtension(ctx, in, "103", opts)
+	_ = srv.deliver(ctx, in, "103", delivery{opts: opts, callback: "101"})
 
 	if md.total() != 0 {
 		t.Fatalf("DND must not dial callee, invites=%d", md.total())
@@ -56,7 +56,7 @@ func TestHandleHuntAllDNDNoDial(t *testing.T) {
 	defer cancel()
 	in := testInviteDialog("hunt-dnd", "101", "501")
 	opts := srv.connectOpts("101", "501")
-	_ = srv.handleHunt(ctx, in, "501", opts)
+	_ = srv.deliver(ctx, in, "501", delivery{opts: opts, callback: "101"})
 
 	if md.total() != 0 {
 		t.Fatalf("all-DND hunt must not dial, invites=%d", md.total())

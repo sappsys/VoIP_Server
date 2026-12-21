@@ -15,25 +15,23 @@ import (
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	filter := r.URL.Query().Get("filter")
-	s.renderWithHead(w, r, s.statusPageHTML(filter), statusScript)
+	s.renderWithHead(w, r, s.statusPageHTML(filter, s.refreshSeconds(r), s.isAdmin(r)), statusScript)
 }
 
 func (s *Server) handleStatusFragment(w http.ResponseWriter, r *http.Request) {
 	filter := r.URL.Query().Get("filter")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(s.statusLiveHTML(s.statusReport(), s.filteredCallLog(filter), filter)))
+	w.Write([]byte(s.statusLiveHTML(s.statusReport(), s.filteredCallLog(filter), filter, s.isAdmin(r))))
 }
 
-func (s *Server) statusPageHTML(filter string) string {
+func (s *Server) statusPageHTML(filter string, every int, admin bool) string {
 	report := s.statusReport()
 	var b strings.Builder
 	b.WriteString(pageHeader("Status",
-		fmt.Sprintf("Version <strong>%s</strong> · live view, refreshes every 5 seconds",
-			html.EscapeString(version.Version))))
+		fmt.Sprintf("Version <strong>%s</strong> · live view, %s",
+			html.EscapeString(version.Version), refreshText(every))))
 	src := "/status/fragment?filter=" + url.QueryEscape(filter)
-	b.WriteString(`<div id="status-live" data-src="` + html.EscapeString(src) + `">`)
-	b.WriteString(s.statusLiveHTML(report, s.filteredCallLog(filter), filter))
-	b.WriteString(`</div>`)
+	b.WriteString(liveSection(src, every, s.statusLiveHTML(report, s.filteredCallLog(filter), filter, admin)))
 	return b.String()
 }
 
@@ -51,7 +49,7 @@ func (s *Server) filteredCallLog(filter string) []store.CallLogEntry {
 	return out
 }
 
-func (s *Server) statusLiveHTML(report pbx.StatusReport, log []store.CallLogEntry, filter string) string {
+func (s *Server) statusLiveHTML(report pbx.StatusReport, log []store.CallLogEntry, filter string, admin bool) string {
 	hist, _ := s.store.ListExtensionHistory()
 
 	var b strings.Builder
@@ -121,22 +119,11 @@ func (s *Server) statusLiveHTML(report pbx.StatusReport, log []store.CallLogEntr
 	if len(log) == 0 {
 		logBody.WriteString(emptyState("No matching call records."))
 	} else {
-		var rows strings.Builder
-		for _, e := range log {
-			trunk := e.TrunkName
-			if trunk == "" && e.TrunkPrefix != "" {
-				trunk = e.TrunkPrefix
-			}
-			if trunk == "" {
-				trunk = "—"
-			}
-			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
-				html.EscapeString(e.StartedAt.Format("2006-01-02 15:04:05")),
-				html.EscapeString(e.Direction),
-				html.EscapeString(e.Caller), html.EscapeString(e.Callee),
-				html.EscapeString(trunk)))
+		back := "/status"
+		if filter != "" {
+			back += "?filter=" + url.QueryEscape(filter)
 		}
-		logBody.WriteString(dataTable(th("Time", "Direction", "Caller", "Callee", "Trunk"), rows.String()))
+		logBody.WriteString(s.callTable(log, admin, back))
 	}
 	b.WriteString(panel("Call audit log", logBody.String()))
 	return b.String()

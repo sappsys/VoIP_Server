@@ -1,4 +1,4 @@
 package version
 
 // Version is the VoIP PBX server release tag.
-const Version = "v0.2.3beta"
+const Version = "v0.2.4beta"

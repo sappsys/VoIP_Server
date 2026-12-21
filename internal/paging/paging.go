@@ -33,7 +33,7 @@ func (h *Handler) Page(ctx context.Context, dg call.Dialer, in *diago.DialogServ
 		return err
 	}
 	if group.Mode == "multicast" {
-		return h.multicast(ctx, in, group.MulticastAddress, opts.ExternalIP)
+		return h.multicast(ctx, in, group, opts)
 	}
 	return h.unicast(ctx, dg, in, members, opts)
 }

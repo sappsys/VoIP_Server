@@ -58,9 +58,79 @@ In a sequential hunt group the ring timeout applies to each member in turn.
 
 Hunt groups skip members who are on DND. If every member is on DND, the caller rings with no answer.
 
+### Voicemail
+
+| Dial | Action |
+|------|--------|
+| `*70` | Listen to your messages |
+| `*70<ext>` | Open another mailbox; asks for its PIN |
+| `*70<group>` | Listen to the messages of a hunt group, e.g. `*70500` |
+| `*71<ext>` | Leave a message without ringing the phone; also `*71<group>` |
+
+Switch voicemail on in the settings of an extension (web UI → Extensions). It takes calls that are not answered, that come while the phone is busy, offline or on do not disturb, and calls that a forwarding could not deliver.
+
+While listening: **5** repeats, **4** goes back, **6** goes on, **7** deletes, **0** records your greeting, **#** ends. New messages come first. After the last one, **0** records the greeting.
+
+- From outside: call the extension, press `*` during the greeting and enter the PIN. A mailbox without a PIN cannot be opened this way. After 10 wrong PINs in a row it stays closed to other phones for an hour.
+- Callers can press `#` to skip the greeting, and `#` again when they have finished.
+- The phone's message light needs no setup on most phones. On a Yealink, set **Account → Advanced → Voice Mail** to `*70` so that its message key dials the mailbox.
+- A mailbox holds 100 messages of up to 3 minutes; change this under `[voicemail]` in `config.toml`.
+- Administrators can open every mailbox in the web UI. Other users see the mailbox of the extension set in their account.
+- Deleting an extension deletes its messages and greeting: its number may be given to somebody else.
+
+#### Shared voicemail of a hunt group
+
+The voicemail of the members does not take calls to a group. Switch on **Shared voicemail** in the settings of the group (web UI → Hunt), and the group has a mailbox for the calls nobody answers. If the group also has a number under "If nobody answers", that is tried first.
+
+- The message light of every member goes on. It goes off for all when one of them has listened: the messages are shared, and so is deleting them.
+- `*70<group>` works from every phone of the PBX. With a PIN, phones that are not in the group have to enter it. From outside the mailbox opens only with a PIN.
+- `*70` on a member's phone plays the group's new messages after its own.
+- Only members, and callers who entered the PIN, can record the group's greeting on the phone.
+- In the web UI, administrators and the users of the members' extensions see the mailbox.
+- To send a trunk's unanswered calls there without a group ringing, use `*71<group>` as the trunk's "If nobody answers" or "When closed" number.
+
+### Call forwarding
+
+| Dial | Action |
+|------|--------|
+| `*72<number>` | Forward all calls |
+| `*74<number>` | Forward when busy or on do not disturb |
+| `*75<number>` | Forward if nobody answers |
+| `*76<number>` | Forward while the phone is offline |
+| `*72`, `*74`, `*75`, `*76` | Stop that forwarding |
+| `*73` | Stop all forwarding |
+
+For an outside number, dial it as you would call it, with the trunk's prefix: `*729007700900123`. The call to it goes out over your trunk and is charged to you.
+
+- A call to a hunt group, or from a trunk that rings all extensions, does not follow the forwarding of its members.
+- Transfers follow "forward all calls" only.
+- An extension cannot forward to a number it may not call.
+- Calls that would go round in circles end with busy tone or voicemail.
+
+### Recording a call
+
+Key `*68` during a call to start recording and again to stop. Both parties hear an announcement before it starts. Calls can also be recorded always, per extension. Recordings are on the web UI's Calls → Recordings page, for administrators only, and are deleted after 90 days (Settings page).
+
+**The law:** in the UK and most other countries people must know that they are recorded and why, and recordings are personal data. The announcement can be switched off on the Settings page; do that only if you tell people in another way. With the announcement on, a call is not recorded if it cannot be played.
+
 ### Paging
 
-Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default mode is unicast intercom to group members. Multicast mode sends the audio to the group’s multicast address; the phones must be set to listen to it.
+Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default mode is unicast intercom to group members.
+
+Multicast mode sends the audio to the group's multicast address. Nothing rings: the phones must be set to listen to that address and port, on the same channel. **Multicast phones** chooses the paging format:
+
+| Multicast phones | Channel | Notes |
+|------------------|---------|-------|
+| All phones (basic paging) | 0 | Plain RTP: Yealink and Grandstream channel 0, Snom (G.711 µ-law only), Fanvil, Algo, Barix, Home Assistant. The phones must be set to the group's codec (G.711 µ-law or G.722) |
+| Yealink | 1–30 | The channel set on the phone; 1–25 also reach the same Polycom paging groups |
+| Grandstream | 1–50 | The Multicast Channel Number set on the phone |
+| Polycom / Poly group paging | 1–25 | The paging group; 24 is priority, 25 emergency |
+| Polycom / Poly push-to-talk | 1–25 | The push-to-talk channel; 24 is priority, 25 emergency |
+| Linksys / Cisco SPA | – | Phones are told to listen on UDP port 6061 of the address; usual address 224.168.168.168:34567 |
+
+The caller hears a short beep when the phones are ready: speak after it. A second beep in the first seconds means that the caller's phone had stopped sending sound, so what was said before it is lost.
+
+Except for basic paging and Linksys, the page is announced to the phones first and listeners hear it up to a second late; nothing said is lost.
 
 ---
 
@@ -73,6 +143,7 @@ Dial `*<code>` where code is 80–99 (configured in web UI → Paging). Default 
    - Speed dial `*66` Redial, `*69` Call return
    - During a call: `*77` transfer, `*85` park
    - Idle: `*78` / `*79` DND, `*86xxx` retrieve
+5. **Account → Advanced → Voice Mail** = `*70`: the message key then opens the mailbox.
 
 **Recommended**
 
@@ -92,6 +163,12 @@ URL: `http://<server>:7030` (default `admin` / `admin`).
 | Extensions | Create/edit extension TOML files |
 | Hunt / Conferences / Paging | SQLite-managed features |
 | Trunks | Add/edit/delete trunks (files in `trunks/`), inbound route targets; `config.toml` trunks are read-only here |
+| Calls | Search the call log, export it as CSV, block callers, recordings |
+| Voicemail | Messages and greetings |
+| Menus | "Press 1 for…" menus on 700–799 |
+| Hours | Opening hours and holidays |
+| Security | Blocked callers, withheld numbers, login protection |
+| Settings | Theme and refresh; for administrators call recording, trunk alerts and hold music |
 | Reload | Re-read `config.toml` and extensions without restart |
 
 Change the default passwords before production.
@@ -100,6 +177,34 @@ Change the default passwords before production.
 - `[[web.users]]` creates web users. A password changed in the web UI stays until you change that user’s entry in `config.toml`.
 - The last admin cannot be deleted.
 - `extensions/example.toml` is a template and never becomes an extension.
+
+### Where trunk calls go
+
+Each trunk's route (Trunks page) says who gets its calls: all extensions, an extension, a hunt group, or a menu or other number. Two more choices can stay on their default, the first in each list. "Another number…", the last, is for numbers that are not in the list, such as a mobile with the trunk's prefix.
+
+- **If nobody answers**: a number, a menu, or `*71<ext>` for a mailbox. An extension with voicemail takes the message itself.
+- **When closed**: used outside the opening hours, on holidays, or while the Hours page is set to Closed. "Same as when open" means that calls ring as usual. Opening hours use the server's time, which the Hours page shows.
+
+### Menus
+
+Add a menu with a number from 700 to 799, then record or upload its greeting: it has to tell callers what to press. A menu without a greeting asks for an extension number. Try it by dialling 700 from a phone, then choose it in the trunk's route. With direct dial on, callers can also enter an extension (100–499) or a hunt group; they never reach trunks or star codes.
+
+### Security
+
+- **Failed logins** are counted for each address, separately for phones and the web pages. Trunks and registered phones are never blocked. Phones behind one router share an address: enter it under "Never block" if a wrongly configured phone keeps locking the others out. The list is forgotten at a restart.
+- The web pages see the address of the connection. Behind a reverse proxy all users have the proxy's address, so add it to "Never block".
+- **Blocked callers** hear that the call is refused (603). Callers without a number, if those are refused, hear that unidentified calls are not accepted.
+- **Outside calls** can be limited per extension. A PBX that can be reached from the internet should allow only what each phone needs: stolen logins are used to call expensive numbers.
+
+### Trunk alerts
+
+A trunk counts as down when it does not answer the keepalive or its registration fails for 2 minutes (Settings page). The webhook gets a JSON POST:
+
+```json
+{"event":"trunk_down","trunk":"Provider","state":"unreachable","detail":"…","since":"2026-12-21T09:00:00Z","text":"Trunk Provider has been down since 09:00 on 21 December: unreachable."}
+```
+
+`event` is `trunk_down`, `trunk_up` or `test`. A trunk with neither registration nor keepalive is not monitored.
 
 ---
 
@@ -130,6 +235,9 @@ Configured in `config.toml` under `[media] codecs` (preference order). Defaults 
 | Video not working | Both extensions `video_enabled = true`; both offer H.264; a direct call between extensions (not hunt groups or trunks) |
 | Inbound trunk calls refused | Log shows `call refused: unknown caller`: add the source address to the trunk’s `inbound_hosts` |
 | Star code or outside call refused | The phone must be registered, or answer the password challenge |
+| Message light stays off | The extension has voicemail and is registered; the phone accepts NOTIFY `message-summary` |
+| Forwarded call to a mobile fails | The number needs the trunk's prefix; the extension must be allowed to call it; some providers refuse calls that show another caller's number |
+| Phone cannot register, password is right | Its address may be blocked: Security page → Blocked logins |
 | Star code does nothing | Verify `[features]` in `config.toml`; use Reload or restart |
 
 ### Stopping and upgrading
@@ -146,7 +254,7 @@ Run in foreground for SIP traces:
 ./voip-server -config config.toml
 ```
 
-Look for `dnd updated`, `call parked`, `transfer complete`, `park retrieve failed`.
+Look for `call forwarded`, `voicemail left`, `caller refused`, `address blocked after failed logins`, `trunk alert`, `dnd updated`, `call parked`, `transfer complete`, `park retrieve failed`.
 
 Every call from an extension or trunk ends with one `call ended` line (level INFO):
 
@@ -173,8 +281,11 @@ The archive includes:
 - `config.toml` (server, trunks, features, web users seed)
 - `extensions/*.toml` (SIP extension credentials and settings)
 - `trunks/trunk-*.toml` (trunks added in the web UI, with their provider credentials). Restoring a backup made before this existed leaves the current trunk files alone
-- SQLite database (`data/pbx.db` by default) — hunt groups, conferences, paging, trunk routes, phonebook DB, web users, call log
-- Optional: MOH WAV files and static phonebook XML
+- SQLite database (`data/pbx.db` by default) — hunt groups, conferences, paging, menus, opening hours, blocked callers, trunk routes, phonebook DB, web users, call log
+- Greetings of mailboxes and menus
+- Optional: voicemail messages, MOH WAV files and static phonebook XML
+
+Recorded calls are **not** in the archive; copy `data/recordings/` yourself if you need them. Archives are limited to 500 MB.
 
 Restore replaces those files and reloads the running PBX configuration (no restart required for SIP/extensions or trunks: trunk keepalives pick up changes within 10 seconds; restart after listen-address changes). Restored files are written mode 0640.
 

@@ -7,6 +7,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sappsys/VoIP_Server/internal/config"
+	"github.com/sappsys/VoIP_Server/internal/guard"
 	"github.com/sappsys/VoIP_Server/internal/paging"
 	"github.com/sappsys/VoIP_Server/internal/pbx"
 	"github.com/sappsys/VoIP_Server/internal/store"
@@ -116,6 +118,33 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/hunt", s.auth(s.handleHunt))
 	mux.HandleFunc("/hunt/save", s.auth(s.handleHuntSave))
 	mux.HandleFunc("/hunt/delete", s.auth(s.handleHuntDelete))
+	mux.HandleFunc("/calls", s.auth(s.handleCalls))
+	mux.HandleFunc("/calls/export.csv", s.auth(s.handleCallsExport))
+	mux.HandleFunc("/calls/recordings", s.auth(s.handleRecordings))
+	mux.HandleFunc("/calls/recordings/file", s.auth(s.handleRecordingFile))
+	mux.HandleFunc("/calls/recordings/delete", s.auth(s.handleRecordingDelete))
+	mux.HandleFunc("/voicemail", s.auth(s.handleVoicemail))
+	mux.HandleFunc("/voicemail/file", s.auth(s.handleVoicemailFile))
+	mux.HandleFunc("/voicemail/heard", s.auth(s.handleVoicemailHeard))
+	mux.HandleFunc("/voicemail/delete", s.auth(s.handleVoicemailDelete))
+	mux.HandleFunc("/voicemail/greeting/", s.auth(s.handleGreeting))
+	mux.HandleFunc("/menus", s.auth(s.handleMenus))
+	mux.HandleFunc("/menus/save", s.auth(s.handleMenuSave))
+	mux.HandleFunc("/menus/delete", s.auth(s.handleMenuDelete))
+	mux.HandleFunc("/menus/greeting/", s.auth(s.handleMenuGreeting))
+	mux.HandleFunc("/hours", s.auth(s.handleHours))
+	mux.HandleFunc("/hours/save", s.auth(s.handleHoursSave))
+	mux.HandleFunc("/hours/holiday", s.auth(s.handleHolidayAdd))
+	mux.HandleFunc("/hours/holiday/delete", s.auth(s.handleHolidayDelete))
+	mux.HandleFunc("/security", s.auth(s.handleSecurity))
+	mux.HandleFunc("/security/block", s.auth(s.handleCallerBlock))
+	mux.HandleFunc("/security/unblock", s.auth(s.handleCallerUnblock))
+	mux.HandleFunc("/security/withheld", s.auth(s.handleWithheld))
+	mux.HandleFunc("/security/login", s.auth(s.handleLoginProtection))
+	mux.HandleFunc("/security/login/unblock", s.auth(s.handleLoginUnblock))
+	mux.HandleFunc("/settings/recording", s.auth(s.handleRecordingSettings))
+	mux.HandleFunc("/settings/alerts", s.auth(s.handleAlertSettings))
+	mux.HandleFunc("/settings/alerts/test", s.auth(s.handleAlertTest))
 	mux.HandleFunc("/conferences", s.auth(s.handleConferences))
 	mux.HandleFunc("/conferences/save", s.auth(s.handleConferenceSave))
 	mux.HandleFunc("/conferences/delete", s.auth(s.handleConferenceDelete))
@@ -124,6 +153,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/paging/delete", s.auth(s.handlePagingDelete))
 	mux.HandleFunc("/trunks", s.auth(s.handleTrunks))
 	mux.HandleFunc("/trunks/route", s.auth(s.handleTrunkRouteSave))
+	mux.HandleFunc("/trunks/emergency", s.auth(s.handleEmergencyTrunk))
 	mux.HandleFunc("/trunks/save", s.auth(s.handleTrunkSave))
 	mux.HandleFunc("/trunks/delete", s.auth(s.handleTrunkDelete))
 	mux.HandleFunc("/dashboard/fragment", s.auth(s.handleDashboardFragment))
@@ -138,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/phonebook/", s.handlePhonebookStatic)
 	mux.HandleFunc("/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/settings/look", s.auth(s.handleLookSave))
+	mux.HandleFunc("/settings/refresh", s.auth(s.handleRefreshSave))
 	mux.HandleFunc("/settings/moh/upload", s.auth(s.handleMOHUpload))
 	mux.HandleFunc("/settings/moh/playlist", s.auth(s.handleMOHPlaylist))
 	mux.HandleFunc("/settings/moh/delete", s.auth(s.handleMOHDelete))
@@ -159,17 +190,21 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// statusScript refreshes the status page. It has no external parts: a PBX often has
+// statusScript refreshes the live part of a page, see liveSection. It has no external parts: a PBX often has
 // no internet access.
 const statusScript = `<script>
 document.addEventListener("DOMContentLoaded", function () {
   var live = document.getElementById("status-live");
+  var seconds = Number(live.dataset.refresh), busy = false;
+  if (!seconds) { return; }
   setInterval(function () {
+    if (busy) { return; }
+    busy = true;
     fetch(live.dataset.src).then(function (res) {
       if (res.redirected) { location.reload(); return null; }
       return res.ok ? res.text() : null;
-    }).then(function (html) { if (html !== null) { live.innerHTML = html; } }).catch(function () {});
-  }, 5000);
+    }).then(function (html) { if (html !== null) { live.innerHTML = html; } }).catch(function () {}).then(function () { busy = false; });
+  }, seconds * 1000);
 });
 </script>`
 
@@ -189,13 +224,13 @@ func (s *Server) renderWithHead(w http.ResponseWriter, r *http.Request, content,
 	page = strings.Replace(page, "{{MODE}}", modeForm(look.mode, back), 1)
 	adminNav := ""
 	if s.isAdmin(r) {
-		adminNav = `<a href="/users">Users</a><a href="/backup">Backup</a>`
+		adminNav = `<a href="/security">Security</a><a href="/users">Users</a><a href="/backup">Backup</a>`
 	}
 	page = strings.Replace(page, "{{ADMIN_NAV}}", adminNav, 1)
 	// Mark the current tab; /trunks/save showing an error is still Trunks.
 	tab := `<a href="/` + strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)[0] + `"`
 	page = strings.Replace(page, tab, tab+` aria-current="page"`, 1)
-	page = strings.Replace(page, "{{CONTENT}}", content, 1)
+	page = strings.Replace(page, "{{CONTENT}}", s.alertBanner()+content, 1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(page))
 }
@@ -213,10 +248,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(page))
 		return
 	}
+	if s.loginBlocked(w, r) {
+		return
+	}
 	user := r.FormValue("username")
 	pass := r.FormValue("password")
 	u, err := s.store.GetWebUserByUsername(user)
 	if err != nil || u == nil || !store.CheckPassword(u.PasswordHash, pass) {
+		s.guard().Fail(guard.Web, r.RemoteAddr, user)
 		errHTML := `<p class="error">Invalid credentials</p>`
 		w.Header().Set("Content-Type", "text/html")
 		page := strings.Replace(loginPage, "{{ERR}}", errHTML, 1)
@@ -225,6 +264,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(page))
 		return
 	}
+	s.guard().Forget(guard.Web, r.RemoteAddr)
 	s.sessions.Set(w, user)
 	s.userLook(u).setCookie(w) // for the sign-in page of this browser
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -237,8 +277,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	admin := s.isAdmin(r)
-	body := pageHeader("Dashboard", "Live overview; refreshes every 5 seconds.") +
-		`<div id="status-live" data-src="/dashboard/fragment">` + s.dashboardLiveHTML() + `</div>` +
+	every := s.refreshSeconds(r)
+	body := pageHeader("Dashboard", "Live overview; "+refreshText(every)+".") +
+		liveSection("/dashboard/fragment", every, s.dashboardLiveHTML()) +
 		adminOnly(admin, panel("Reload configuration", formPost("/reload", formActions(`<button type="submit">Reload config</button>`))))
 	s.renderWithHead(w, r, body, statusScript)
 }
@@ -284,7 +325,8 @@ func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rows string
-	for _, e := range exts {
+	for _, n := range sortedExtensions(exts) {
+		e := exts[n]
 		actions := ""
 		if admin {
 			actions = rowActions(
@@ -292,10 +334,11 @@ func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 				deleteForm("/extensions/delete", "extension", e.Extension),
 			)
 		}
-		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
-			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName), yesNo(e.Enabled), yesNo(e.CallWaiting), yesNo(e.DND), actions)
+		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName), yesNo(e.Enabled), yesNo(e.CallWaiting), yesNo(e.DND),
+			yesNo(e.Voicemail), html.EscapeString(forwardText(e)), actions)
 	}
-	headers := th("Ext", "Name", "Enabled", "CW", "DND")
+	headers := th("Ext", "Name", "Enabled", "CW", "DND", "Voicemail", "Forwards")
 	if admin {
 		headers += th("Actions")
 	}
@@ -330,6 +373,7 @@ func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 				checkField("Enabled", fmt.Sprintf(`<input type="checkbox" name="enabled" value="1"%s>`, checkedAttr(enabled)))+
 				checkField("Call waiting", fmt.Sprintf(`<input type="checkbox" name="call_waiting" value="1"%s>`, checkedAttr(cw)))+
 				checkField("Video", fmt.Sprintf(`<input type="checkbox" name="video_enabled" value="1"%s>`, checkedAttr(editing != nil && editing.VideoEnabled)))+
+				s.extensionServiceFields(editing)+
 				editFormActions(editing != nil, "/extensions",
 					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "extension")))),
 		)))
@@ -345,15 +389,25 @@ func (s *Server) handleExtensionSave(w http.ResponseWriter, r *http.Request) {
 	if max <= 0 {
 		max = config.DefaultMaxCallsPerExtension
 	}
-	ext := &config.Extension{
-		Extension:            r.FormValue("extension"),
-		DisplayName:          r.FormValue("display_name"),
-		Password:             r.FormValue("password"),
-		Enabled:              r.FormValue("enabled") == "1",
-		CallWaiting:          r.FormValue("call_waiting") == "1",
-		VideoEnabled:         r.FormValue("video_enabled") == "1",
-		MaxSimultaneousCalls: max,
+	existing, err := s.loadExtensions()
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
 	}
+	// What the form does not have, such as do not disturb, stays as it is.
+	ext := &config.Extension{Extension: r.FormValue("extension")}
+	old, known := existing[ext.Extension]
+	if known {
+		*ext = *old
+	}
+	ext.DisplayName = r.FormValue("display_name")
+	if p := r.FormValue("password"); p != "" {
+		ext.Password = p
+	}
+	ext.Enabled = r.FormValue("enabled") == "1"
+	ext.CallWaiting = r.FormValue("call_waiting") == "1"
+	ext.VideoEnabled = r.FormValue("video_enabled") == "1"
+	ext.MaxSimultaneousCalls = max
 	if ext.Extension == "" {
 		http.Error(w, "missing extension", 400)
 		return
@@ -361,18 +415,11 @@ func (s *Server) handleExtensionSave(w http.ResponseWriter, r *http.Request) {
 	if ext.DisplayName == "" {
 		ext.DisplayName = ext.Extension
 	}
-	existing, err := s.loadExtensions()
-	if err != nil {
+	if err := s.extensionServices(r, ext, old); err != nil {
 		s.saved(w, r, err, "")
 		return
 	}
-	if old, ok := existing[ext.Extension]; ok {
-		ext.DND = old.DND
-		ext.Voicemail = old.Voicemail
-		if ext.Password == "" {
-			ext.Password = old.Password
-		}
-	} else if max := s.config().Limits.MaxExtensions; max > 0 && len(existing) >= max {
+	if max := s.config().Limits.MaxExtensions; !known && max > 0 && len(existing) >= max {
 		s.saved(w, r, fmt.Errorf("limits.max_extensions (%d) reached", max), "")
 		return
 	}
@@ -391,11 +438,16 @@ func (s *Server) handleExtensionDelete(w http.ResponseWriter, r *http.Request) {
 	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
 	}
-	if err := config.DeleteExtensionFile(s.extDir, r.FormValue("extension")); err != nil {
+	ext := r.FormValue("extension")
+	if err := config.DeleteExtensionFile(s.extDir, ext); err != nil {
 		s.saved(w, r, err, "")
 		return
 	}
-	s.saved(w, r, s.reloadExtensions(), "/extensions")
+	err := s.reloadExtensions()
+	if err == nil && s.pbx != nil {
+		err = s.pbx.ClearMailbox(ext) // the number may be given to somebody else
+	}
+	s.saved(w, r, err, "/extensions")
 }
 
 func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
@@ -423,11 +475,11 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 				deleteForm("/hunt/delete", "id", fmt.Sprintf("%d", g.ID)),
 			)
 		}
-		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td></tr>`,
+		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
 			html.EscapeString(g.Number), html.EscapeString(g.Name), html.EscapeString(g.Strategy),
-			g.RingTimeoutSeconds, html.EscapeString(strings.Join(members, ", ")), actions)
+			g.RingTimeoutSeconds, html.EscapeString(strings.Join(members, ", ")), html.EscapeString(g.NoAnswer), yesNo(g.Voicemail), actions)
 	}
-	headers := th("Number", "Name", "Strategy", "Timeout", "Members")
+	headers := th("Number", "Name", "Strategy", "Timeout", "Members", "If nobody answers", "Voicemail")
 	if admin {
 		headers += th("Actions")
 	}
@@ -437,11 +489,15 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 	nameVal := ""
 	strategy := "simultaneous"
 	timeout := "20"
+	noAnswer := ""
+	voicemail, hasPIN := false, false
 	if editing != nil {
+		voicemail, hasPIN = editing.Voicemail, editing.VoicemailPIN != ""
 		numberAttrs = ` readonly`
 		numberVal = editing.Number
 		nameVal = editing.Name
 		strategy = editing.Strategy
+		noAnswer = editing.NoAnswer
 		timeout = fmt.Sprintf("%d", editing.RingTimeoutSeconds)
 	}
 	hiddenID := ""
@@ -456,8 +512,12 @@ func (s *Server) handleHunt(w http.ResponseWriter, r *http.Request) {
 				field("Number", fmt.Sprintf(`<input name="number" placeholder="500" required%s%s>`, valAttr(numberVal), numberAttrs))+
 				field("Name", fmt.Sprintf(`<input name="name" placeholder="Sales"%s>`, valAttr(nameVal)))+
 				field("Strategy", strategySelect(strategy))+
-				field("Ring timeout", fmt.Sprintf(`<input name="ring_timeout" placeholder="20"%s>`, valAttr(timeout)))+
+				field("Ring timeout (seconds, empty = 20)", fmt.Sprintf(`<input name="ring_timeout" placeholder="20"%s>`, valAttr(timeout)))+
 				field("Members", fmt.Sprintf(`<input name="members" placeholder="101,102"%s>`, valAttr(editMembers)))+
+				s.destinations().field("If nobody answers", "no_answer", noAnswer, "Voicemail if switched on, otherwise busy tone", numberVal)+
+				formHeading("Shared voicemail", s.groupVoicemailNote())+
+				checkbox("Voicemail", "voicemail", voicemail)+
+				voicemailPINFields("PIN for phones outside the group", "none: every phone of the PBX opens the mailbox", hasPIN)+
 				editFormActions(editing != nil, "/hunt",
 					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "group")))),
 		)))
@@ -479,7 +539,24 @@ func (s *Server) handleHuntSave(w http.ResponseWriter, r *http.Request) {
 		s.saved(w, r, err, "")
 		return
 	}
-	var err error
+	var old store.HuntGroup
+	var lights []string // members whose message light may change
+	if g, _ := s.store.GetHuntGroup(id); g != nil {
+		old, number = *g, g.Number // the number is that of the mailbox
+		lights, _ = s.store.HuntMembers(id)
+	}
+	noAnswer, err := s.destination(r, "no_answer", "If nobody answers", old.NoAnswer, nil)
+	if err == nil && noAnswer == number {
+		err = errors.New("a group cannot send its unanswered calls to itself")
+	}
+	voicemail, pin := r.FormValue("voicemail") == "1", ""
+	if err == nil {
+		pin, err = voicemailPIN(r, old.VoicemailPIN)
+	}
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
 	if id > 0 {
 		err = s.store.UpdateHuntGroup(id, name, number, strategy, timeout)
 	} else if err = s.store.CreateHuntGroup(name, number, strategy, timeout); err == nil {
@@ -490,6 +567,20 @@ func (s *Server) handleHuntSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		err = s.store.SetHuntMembers(id, members)
+	}
+	if err == nil {
+		err = s.store.SetHuntNoAnswer(id, noAnswer)
+	}
+	if err == nil {
+		err = s.store.SetHuntVoicemail(id, voicemail, pin)
+	}
+	if err == nil && s.pbx != nil && (voicemail || old.Voicemail) {
+		for _, m := range members {
+			if !slices.Contains(lights, m) {
+				lights = append(lights, m)
+			}
+		}
+		s.pbx.RefreshLights(lights)
 	}
 	s.saved(w, r, err, "/hunt")
 }
@@ -506,8 +597,22 @@ func (s *Server) handleHuntDelete(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "group referenced by trunk route", 400)
 			return
 		}
+		for _, number := range []string{g.Number, s.config().Features.FeatureCodes().VoicemailLeave + g.Number} {
+			if user := s.usedBy(number); user != "" {
+				http.Error(w, "group is used by "+user, 400)
+				return
+			}
+		}
 	}
-	s.saved(w, r, s.store.DeleteHuntGroup(id), "/hunt")
+	members, _ := s.store.HuntMembers(id)
+	err := s.store.DeleteHuntGroup(id)
+	if err == nil && g != nil && s.pbx != nil {
+		err = s.pbx.ClearMailbox(g.Number) // a new group may get the number
+		if g.Voicemail {
+			s.pbx.RefreshLights(members)
+		}
+	}
+	s.saved(w, r, err, "/hunt")
 }
 
 func (s *Server) handleConferences(w http.ResponseWriter, r *http.Request) {
@@ -625,7 +730,7 @@ func (s *Server) handlePaging(w http.ResponseWriter, r *http.Request) {
 		}
 		rows += fmt.Sprintf(`<tr><td>*%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
 			html.EscapeString(p.Code), html.EscapeString(p.Name), html.EscapeString(p.Mode),
-			html.EscapeString(p.MulticastAddress), html.EscapeString(strings.Join(members, ", ")), actions)
+			html.EscapeString(multicastText(p)), html.EscapeString(strings.Join(members, ", ")), actions)
 	}
 	headers := th("Code", "Name", "Mode", "Multicast", "Members")
 	if admin {
@@ -637,7 +742,8 @@ func (s *Server) handlePaging(w http.ResponseWriter, r *http.Request) {
 	nameVal := ""
 	mode := "unicast"
 	mcastVal := ""
-	channelVal := "0"
+	codec := store.PageCodecPCMU
+	channel, phones := 0, paging.AllPhones
 	hiddenID := ""
 	if editing != nil {
 		codeAttrs = ` readonly`
@@ -645,7 +751,8 @@ func (s *Server) handlePaging(w http.ResponseWriter, r *http.Request) {
 		nameVal = editing.Name
 		mode = editing.Mode
 		mcastVal = editing.MulticastAddress
-		channelVal = fmt.Sprintf("%d", editing.Channel)
+		codec = editing.Codec
+		channel, phones = editing.Channel, paging.FormatOf(editing).Key
 		hiddenID = hiddenField("id", fmt.Sprintf("%d", editing.ID))
 	}
 
@@ -657,12 +764,15 @@ func (s *Server) handlePaging(w http.ResponseWriter, r *http.Request) {
 				field("Name", fmt.Sprintf(`<input name="name" placeholder="All hands"%s>`, valAttr(nameVal)))+
 				field("Mode", modeSelect(mode))+
 				field("Multicast address", fmt.Sprintf(`<input name="multicast_address" placeholder="224.0.1.100:10000"%s>`, valAttr(mcastVal)))+
-				field("Channel", fmt.Sprintf(`<input name="channel" placeholder="0"%s>`, valAttr(channelVal)))+
+				field("Multicast phones", pagePhonesSelect(phones))+
+				field("Multicast channel", pageChannelSelect(channel))+
+				field("Multicast codec", pageCodecSelect(codec))+
 				field("Members", fmt.Sprintf(`<input name="members" placeholder="101,102"%s>`, valAttr(editMembers)))+
+				`<p class="cell-detail" id="page-note"></p>`+
 				editFormActions(editing != nil, "/paging",
 					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "group")))),
 		)))
-	s.render(w, r, content)
+	s.renderWithHead(w, r, content, pagingScript)
 }
 
 func (s *Server) handlePagingSave(w http.ResponseWriter, r *http.Request) {
@@ -670,27 +780,35 @@ func (s *Server) handlePagingSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := strings.TrimPrefix(r.FormValue("code"), "*")
-	ch := 0
-	fmt.Sscan(r.FormValue("channel"), &ch)
-	name := r.FormValue("name")
-	mode := r.FormValue("mode")
-	mcast := r.FormValue("multicast_address")
+	g := store.PagingGroup{Code: code, Name: r.FormValue("name"), Mode: r.FormValue("mode"),
+		MulticastAddress: r.FormValue("multicast_address"), Codec: r.FormValue("codec"), Phones: r.FormValue("phones")}
 	members := splitCSV(r.FormValue("members"))
 	id := formID(r)
 	err := inRange("paging code", code, 80, 99)
-	if err == nil && mode == "multicast" {
-		_, err = paging.ParseMulticastAddress(mcast)
+	if ch := r.FormValue("channel"); err == nil && ch != "" {
+		if g.Channel, err = strconv.Atoi(ch); err != nil {
+			err = errors.New("the multicast channel must be a number")
+		}
+	}
+	if err == nil && g.Mode == "multicast" {
+		if _, err = paging.ParseMulticastAddress(g.MulticastAddress); err == nil {
+			err = paging.CheckChannel(g.Phones, g.Channel)
+		}
+	}
+	if err == nil && g.Codec != "" && g.Codec != store.PageCodecPCMU && g.Codec != store.PageCodecG722 {
+		err = errors.New("the multicast codec must be pcmu or g722")
 	}
 	if err != nil {
 		s.saved(w, r, err, "")
 		return
 	}
 	if id > 0 {
-		err = s.store.UpdatePagingGroup(id, name, code, mode, mcast, ch)
-	} else if err = s.store.CreatePagingGroup(name, code, mode, mcast, ch); err == nil {
-		var g *store.PagingGroup
-		if g, err = s.store.GetPagingByCode(code); g != nil {
-			id = g.ID
+		g.ID = id
+		err = s.store.UpdatePagingGroup(g)
+	} else if err = s.store.CreatePagingGroup(g); err == nil {
+		var added *store.PagingGroup
+		if added, err = s.store.GetPagingByCode(code); added != nil {
+			id = added.ID
 		}
 	}
 	if err == nil {
@@ -729,18 +847,55 @@ func (s *Server) handleTrunkRouteSave(w http.ResponseWriter, r *http.Request) {
 	}
 	trunkID := 0
 	fmt.Sscan(r.FormValue("trunk_id"), &trunkID)
-	route := store.TrunkRoute{
-		TrunkID:     trunkID,
-		RouteType:   r.FormValue("route_type"),
-		RouteTarget: strings.TrimSpace(r.FormValue("route_target")),
+	target, err := chosen(r, "route_target")
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
+	route := store.TrunkRoute{TrunkID: trunkID, RouteType: r.FormValue("route_type"), RouteTarget: target}
+	if route.RouteType == "" { // the page sends only the number
+		route.RouteType = s.routeType(target)
 	}
 	if route.RouteType == "all" {
-		route.RouteTarget = "" // the box is hidden, but still sent
+		route.RouteTarget = ""
 	} else if route.RouteTarget == "" {
 		s.saved(w, r, errors.New("enter the extension or group that gets the calls"), "")
 		return
 	}
+	old, err := s.store.GetTrunkRoute(trunkID)
+	if err != nil || old == nil {
+		old = &store.TrunkRoute{}
+	}
+	if route.RouteType == "number" {
+		_, err = s.destination(r, "route_target", "Calls go to", old.RouteTarget, nil)
+	} else {
+		err = nil
+	}
+	if err == nil {
+		route.NoAnswer, err = s.destination(r, "no_answer", "If nobody answers", old.NoAnswer, nil)
+	}
+	if err == nil {
+		route.Closed, err = s.destination(r, "closed", "When closed", old.Closed, nil)
+	}
+	if err != nil {
+		s.saved(w, r, err, "")
+		return
+	}
 	s.saved(w, r, s.store.SaveTrunkRoute(route), "/trunks")
+}
+
+// routeType is how a trunk route to a number is stored; no number is every extension.
+func (s *Server) routeType(target string) string {
+	if target == "" {
+		return "all"
+	}
+	if exts, _ := s.loadExtensions(); exts[target] != nil {
+		return "extension"
+	}
+	if g, _ := s.store.GetHuntGroupByNumber(target); g != nil {
+		return "group"
+	}
+	return "number"
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -757,8 +912,8 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 
 	var rows string
 	for _, u := range users {
-		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td></tr>`,
-			html.EscapeString(u.Username), html.EscapeString(NormalizeRole(u.Role)),
+		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(u.Username), html.EscapeString(NormalizeRole(u.Role)), html.EscapeString(u.Extension),
 			rowActions(
 				editLink(fmt.Sprintf("/users?edit=%d", u.ID)),
 				deleteForm("/users/delete", "id", fmt.Sprintf("%d", u.ID)),
@@ -768,6 +923,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	usernameAttrs := ""
 	usernameVal := ""
 	role := RoleUser
+	extension := ""
 	passRequired := ` required`
 	passPlaceholder := "password"
 	hiddenID := ""
@@ -775,18 +931,20 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		usernameAttrs = ` readonly`
 		usernameVal = editing.Username
 		role = NormalizeRole(editing.Role)
+		extension = editing.Extension
 		passRequired = ""
 		passPlaceholder = "Leave blank to keep current password"
 		hiddenID = hiddenField("id", fmt.Sprintf("%d", editing.ID))
 	}
 
 	content := pageHeader("Web users", "Users in <code>config.toml</code> are created at startup. A password changed here stays until the entry in the file changes.") +
-		panel("Accounts", dataTable(th("User", "Role", "Actions"), rows)) +
+		panel("Accounts", dataTable(th("User", "Role", "Extension", "Actions"), rows)) +
 		editPanel(editPanelTitle(editing != nil, "Add user", "Edit user"), formPost("/users/save",
 			hiddenID+
 				field("Username", fmt.Sprintf(`<input name="username" required%s%s>`, valAttr(usernameVal), usernameAttrs))+
 				field("Password", fmt.Sprintf(`<input name="password" type="password" placeholder="%s"%s>`, html.EscapeString(passPlaceholder), passRequired))+
 				roleSelect(role)+
+				selectField("Extension (whose voicemail the user may open)", "extension", extension, s.extensionOptions(extension)...)+
 				editFormActions(editing != nil, "/users",
 					fmt.Sprintf(`<button type="submit">%s</button>`, html.EscapeString(editSubmitLabel(editing != nil, "user")))),
 		))
@@ -820,6 +978,11 @@ func (s *Server) handleUserSave(w http.ResponseWriter, r *http.Request) {
 	username := r.FormValue("username")
 	role := NormalizeRole(r.FormValue("role"))
 	password := r.FormValue("password")
+	extension := strings.TrimSpace(r.FormValue("extension"))
+	if exts, _ := s.loadExtensions(); extension != "" && exts[extension] == nil {
+		s.saved(w, r, fmt.Errorf("there is no extension %s", extension), "")
+		return
+	}
 	id := formID(r)
 	if id > 0 {
 		if role != RoleAdmin && s.lastAdmin(id) {
@@ -854,7 +1017,7 @@ func (s *Server) handleUserSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	redirectTo(w, r, "/users")
+	s.saved(w, r, s.store.SetWebUserExtension(username, extension), "/users")
 }
 
 func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {

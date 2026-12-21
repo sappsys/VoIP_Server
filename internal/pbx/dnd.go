@@ -1,31 +1,15 @@
 package pbx
 
 import (
-	"fmt"
-	"maps"
-
 	"github.com/emiago/diago"
 	"github.com/emiago/sipgo/sip"
 	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
 func (s *Server) setDND(ext string, on bool) error {
-	s.cfgMu.Lock()
-	old, ok := s.exts[ext]
-	if !ok {
-		s.cfgMu.Unlock()
-		return fmt.Errorf("unknown extension %s", ext)
-	}
-	e := *old
-	e.DND = on
-	if err := config.SaveExtension(s.extDir, &e); err != nil {
-		s.cfgMu.Unlock()
+	if err := s.updateExtension(ext, func(e *config.Extension) { e.DND = on }); err != nil {
 		return err
 	}
-	exts := maps.Clone(s.exts)
-	exts[ext] = &e
-	s.cfgMu.Unlock()
-	s.ReloadExtensions(exts)
 	s.presence.NotifyExtension(ext)
 	return nil
 }

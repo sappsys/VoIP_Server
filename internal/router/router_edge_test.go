@@ -19,7 +19,9 @@ func TestRouteDialEdgeCases(t *testing.T) {
 		{"90", KindUnknown, "90"},
 		{"9012345", KindTrunk, "9012345"},
 		{"50", KindUnknown, "50"},
-		{"700", KindUnknown, "700"},
+		{"700", KindAttendant, "700"},
+		{"799", KindAttendant, "799"},
+		{"800", KindUnknown, "800"},
 	}
 	for _, c := range cases {
 		r := RouteDial(c.dial, fc)

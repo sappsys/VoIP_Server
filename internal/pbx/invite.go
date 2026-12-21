@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -13,8 +14,11 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/call"
 	"github.com/sappsys/VoIP_Server/internal/conference"
 	"github.com/sappsys/VoIP_Server/internal/config"
+	"github.com/sappsys/VoIP_Server/internal/guard"
 	"github.com/sappsys/VoIP_Server/internal/hunt"
 	"github.com/sappsys/VoIP_Server/internal/router"
+	"github.com/sappsys/VoIP_Server/internal/store"
+	"github.com/sappsys/VoIP_Server/internal/trunk"
 )
 
 // caller is who sent an INVITE.
@@ -38,9 +42,16 @@ func (s *Server) handleInvite(in *diago.DialogServerSession) {
 			call.EndLeg(in, s.log)
 		}
 	}()
+	s.calling.Add(1)
+	defer s.calling.Done()
 	ctx := in.Context()
 	dial := in.ToUser()
 	c := s.identify(ctx, in)
+	if source := in.InviteRequest.Source(); c.trunk == nil && s.reg.Refused(c.number, source) {
+		s.guard.Fail(guard.Phone, source, c.number)
+		_ = in.Respond(sip.StatusForbidden, "Forbidden", nil)
+		return
+	}
 	s.log.Debug("invite received", "from", c.number, "to", dial, "extension", c.ext, "trusted", c.trusted, "trunk", c.trunk != nil)
 	var cl *callLog
 	if c.ext || c.trunk != nil { // strangers are refused and logged by authorize
@@ -57,7 +68,7 @@ func (s *Server) handleInvite(in *diago.DialogServerSession) {
 		return
 	}
 
-	route := router.RouteDial(dial, s.codes())
+	route, emergency := s.routeCall(dial)
 	cl.setRoute(route.Kind.String(), ringsPhone(route.Kind))
 	if !s.authorize(in, &c, route) {
 		return
@@ -66,7 +77,7 @@ func (s *Server) handleInvite(in *diago.DialogServerSession) {
 		s.handleFeature(ctx, in, c, route)
 		return
 	}
-	if c.trusted && transferable(route.Kind) {
+	if c.trusted && transferable(route.Kind) && !emergency {
 		// The transfer code was dialled before: this number is the target (REQ-XFER-3).
 		if ac := s.registry.ArmedBy(c.number); ac != nil {
 			s.completeTransfer(ctx, in, c, ac, route)
@@ -82,6 +93,49 @@ func (s *Server) handleInvite(in *diago.DialogServerSession) {
 		}
 	}
 	_ = s.placeCall(ctx, in, c, dial, route)
+}
+
+// routeCall routes a number dialled on a phone. Emergency numbers need no trunk
+// prefix; an extension that has the same number (112) keeps it.
+func (s *Server) routeCall(dial string) (route router.Route, emergency bool) {
+	route = router.RouteDial(dial, s.codes())
+	if !slices.Contains(s.config().Security.EmergencyNumbers, dial) || s.extensions()[dial] != nil {
+		return route, false
+	}
+	trunks := s.config().EnabledTrunks()
+	if len(trunks) == 0 {
+		return route, false
+	}
+	down := map[int]bool{}
+	for _, t := range s.trunk.Status() {
+		down[t.ID] = t.State == trunk.StateUnreachable || t.State == trunk.StateRegisterFailed
+	}
+	o, err := s.store.Options()
+	if err != nil {
+		s.log.Warn("emergency call: preferred trunk unknown", "error", err)
+	}
+	use := emergencyTrunk(trunks, o.EmergencyTrunk, down)
+	s.log.Info("emergency call", "to", dial, "trunk", use.Name, "preferred", use.ID == o.EmergencyTrunk)
+	return router.Route{Kind: router.KindTrunk, Prefix: use.Prefix, Rest: dial, Target: dial}, true
+}
+
+// emergencyTrunk picks from the enabled trunks: the preferred one, else the first,
+// that is not down. If all are down the call is tried anyway, in the same order.
+func emergencyTrunk(trunks []config.TrunkConfig, preferred int, down map[int]bool) config.TrunkConfig {
+	order := slices.Clone(trunks)
+	slices.SortStableFunc(order, func(a, b config.TrunkConfig) int {
+		switch {
+		case a.ID == preferred && b.ID != preferred:
+			return -1
+		case b.ID == preferred && a.ID != preferred:
+			return 1
+		}
+		return 0
+	})
+	if i := slices.IndexFunc(order, func(t config.TrunkConfig) bool { return !down[t.ID] }); i >= 0 {
+		return order[i]
+	}
+	return order[0]
 }
 
 func (s *Server) identify(ctx context.Context, in *diago.DialogServerSession) caller {
@@ -110,6 +164,7 @@ func (s *Server) authorize(in *diago.DialogServerSession, c *caller, route route
 	if !c.ext && c.trunk == nil {
 		// Scanners try numbers all day; they must not ring anybody's phone.
 		s.log.Warn("call refused: unknown caller", "from", c.number, "to", in.ToUser(), "source", in.InviteRequest.Source())
+		s.guard.Fail(guard.Phone, in.InviteRequest.Source(), c.number)
 		_ = in.Respond(sip.StatusForbidden, "Forbidden", nil)
 		return false
 	}
@@ -141,7 +196,9 @@ func (s *Server) authorize(in *diago.DialogServerSession, c *caller, route route
 func isFeature(k router.Kind) bool {
 	switch k {
 	case router.KindRedial, router.KindCallReturn, router.KindTransfer, router.KindPark,
-		router.KindParkRetrieve, router.KindDNDActivate, router.KindDNDDeactivate:
+		router.KindParkRetrieve, router.KindDNDActivate, router.KindDNDDeactivate,
+		router.KindVoicemail, router.KindVoicemailLeave, router.KindForwardAlways, router.KindForwardBusy,
+		router.KindForwardNoAnswer, router.KindForwardOffline, router.KindForwardCancel:
 		return true
 	}
 	return false
@@ -155,6 +212,11 @@ func transferable(k router.Kind) bool {
 // placeCall connects an authorized caller to a number and returns when the call is
 // over. It returns call.ErrCallerGone if the caller hung up while it was ringing.
 func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c caller, dial string, route router.Route) error {
+	if route.Kind == router.KindAttendant {
+		if a, err := s.store.GetAttendantByNumber(dial); err != nil || a == nil || !a.Enabled {
+			route.Kind = router.KindUnknown
+		}
+	}
 	if route.Kind == router.KindUnknown {
 		s.log.Debug("wrong number dialed", "from", c.number, "to", dial)
 		if p := s.soundPath(s.config().Sounds.WrongNumber); p != "" {
@@ -168,7 +230,18 @@ func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c
 		call.AnswerAndPlayBusy(ctx, in, s.toneProfile(), s.log)
 		return nil
 	}
-	if _, err := s.calls.TryAcquire(in.ID, c.number, dial, c.name, s.extensions()); err != nil {
+	if c.ext && !s.mayDial(c.number, route) {
+		s.log.Warn("call refused: number not allowed", "from", c.number, "to", dial)
+		s.linkLog(in, s.logCall(c.number, dial, c.name, "outbound-trunk", "", route.Prefix))
+		s.setResult(in, store.ResultRefused)
+		s.announce(ctx, in, s.soundPath("cannot-complete-as-dialed.wav"))
+		return nil
+	}
+	callee := dial
+	if route.Kind == router.KindExtension {
+		callee = "" // ringExtension takes the slot: a busy extension may forward the call
+	}
+	if _, err := s.calls.TryAcquire(in.ID, c.number, callee, c.name, s.extensions()); err != nil {
 		s.log.Debug("call rejected busy", "from", c.number, "to", dial, "error", err)
 		call.AnswerAndPlayBusy(ctx, in, s.toneProfile(), s.log)
 		return nil
@@ -187,22 +260,20 @@ func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c
 			s.log.Warn("record last dialed", "error", err)
 		}
 	}
+	d := delivery{opts: opts, callback: c.number}
 	switch route.Kind {
 	case router.KindExtension:
-		s.recordCall(c.number, dial)
-		return s.bridgeToExtension(ctx, in, dial, opts)
-	case router.KindHunt:
-		s.logCall(c.number, dial, c.name, "internal", "", "")
-		return s.handleHunt(ctx, in, dial, opts)
-	case router.KindConference:
-		s.logCall(c.number, dial, c.name, "internal", "", "")
-		return s.handleConference(ctx, in, dial)
+		s.linkLog(in, s.recordCall(c.number, dial))
+		return s.deliver(ctx, in, dial, d)
+	case router.KindHunt, router.KindConference, router.KindAttendant, router.KindVoicemailLeave:
+		s.linkLog(in, s.logCall(c.number, dial, c.name, "internal", "", ""))
+		return s.deliver(ctx, in, dial, d)
 	case router.KindPaging:
-		s.logCall(c.number, dial, c.name, "internal", "", "")
+		s.linkLog(in, s.logCall(c.number, dial, c.name, "internal", "", ""))
 		return s.handlePaging(ctx, in, route.Target, opts)
 	case router.KindTrunk:
 		if t := s.config().TrunkByPrefix(route.Prefix); t != nil {
-			s.logCall(c.number, dial, c.name, "outbound-trunk", t.Name, t.Prefix)
+			s.linkLog(in, s.logCall(c.number, dial, c.name, "outbound-trunk", t.Name, t.Prefix))
 		}
 		return s.trunk.Outbound(ctx, s.inviteDialer(), in, route.Prefix, route.Rest, opts, s.mohDir(), s.bridge)
 	}
@@ -227,13 +298,16 @@ func (s *Server) connectOpts(from, to string) call.ConnectOpts {
 // inboundTrunk delivers a trunk call to the configured route. It returns false if
 // the trunk has none; the call then follows the dial plan.
 func (s *Server) inboundTrunk(ctx context.Context, in *diago.DialogServerSession, c caller, dial string) bool {
+	if s.refuseCaller(ctx, in, c, dial) {
+		return true
+	}
 	route, err := s.store.GetTrunkRoute(c.trunk.ID)
 	if err != nil || route == nil {
 		return false
 	}
 	target := route.RouteTarget
 	switch route.RouteType {
-	case "extension", "group":
+	case "extension", "group", "number":
 		if target == "" {
 			return false
 		}
@@ -242,8 +316,22 @@ func (s *Server) inboundTrunk(ctx context.Context, in *diago.DialogServerSession
 	default:
 		return false
 	}
-	s.logCall(c.number, target, c.name, "inbound-trunk", c.trunk.Name, c.trunk.Prefix)
-	if _, err := s.calls.TryAcquire(in.ID, "", target, c.name, s.extensions()); err != nil {
+	all := route.RouteType == "all"
+	fallback := route.NoAnswer
+	if route.Closed != "" {
+		if tt, err := s.store.Timetable(); err != nil {
+			s.log.Warn("opening hours", "error", err)
+		} else if open, why := tt.OpenAt(time.Now()); !open {
+			s.log.Info("call outside opening hours", "from", c.number, "trunk", c.trunk.Name, "to", route.Closed, "because", why)
+			target, all, fallback = route.Closed, false, ""
+		}
+	}
+	s.linkLog(in, s.logCall(c.number, target, c.name, "inbound-trunk", c.trunk.Name, c.trunk.Prefix))
+	callee := target
+	if router.RouteDial(target, s.codes()).Kind == router.KindExtension {
+		callee = ""
+	}
+	if _, err := s.calls.TryAcquire(in.ID, "", callee, c.name, s.extensions()); err != nil {
 		call.AnswerAndPlayBusy(ctx, in, s.toneProfile(), s.log)
 		return true
 	}
@@ -254,23 +342,14 @@ func (s *Server) inboundTrunk(ctx context.Context, in *diago.DialogServerSession
 	opts.Headers = call.OutboundHeaders(c.name, c.number, opts.ExternalIP)
 	opts.Trunk = c.trunk.Name
 	// What an extension has to dial to call back.
-	callback := c.trunk.Prefix + c.number
+	d := delivery{opts: opts, callback: c.trunk.Prefix + c.number, fallback: fallback}
 
-	switch route.RouteType {
-	case "extension":
-		if err := s.store.SetLastCaller(target, callback); err != nil {
-			s.log.Warn("record last caller", "error", err)
-		}
-		_ = s.bridgeToExtension(ctx, in, target, opts)
-	case "group":
-		g, ok := s.huntGroup(in, target)
-		if ok {
-			_ = s.connectGroup(ctx, in, g, opts, callback)
-		}
-	case "all":
+	if all {
 		members := s.reg.RegisteredExtensions()
-		_ = s.connectGroup(ctx, in, hunt.Group{Members: members, RingTimeout: call.RingTimeout(opts.RingTimeoutSeconds)}, opts, callback)
+		_ = s.connectGroup(ctx, in, hunt.Group{Members: members, RingTimeout: call.RingTimeout(opts.RingTimeoutSeconds)}, d)
+		return true
 	}
+	_ = s.deliver(ctx, in, target, d)
 	return true
 }
 
@@ -322,55 +401,26 @@ func (s *Server) unavailable(ctx context.Context, in *diago.DialogServerSession)
 	}
 }
 
-func (s *Server) bridgeToExtension(ctx context.Context, in *diago.DialogServerSession, ext string, opts call.ConnectOpts) error {
-	e, ok := s.extensions()[ext]
-	if ok && e.Enabled && e.DND {
-		return s.ringUnanswered(ctx, in)
-	}
-	uri, dest, transport, registered := s.reg.DialTarget(ext)
-	if !ok || !e.Enabled || !registered {
-		s.log.Warn("call to unavailable extension", "from", opts.CallerExt, "to", ext, "exists", ok, "registered", registered)
-		s.unavailable(ctx, in)
-		return nil
-	}
-	s.log.Debug("bridge to extension", "from", opts.CallerExt, "to", ext, "contact", uri.String(), "dest", dest)
-	opts.CalleeExt = ext
-	opts.DialDestination = dest
-	opts.DialTransport = transport
-	return s.bridge.Connect(ctx, s.inviteDialer(), in, uri, opts, s.mohDir())
-}
-
 var errNoGroup = errors.New("no such hunt group")
 
-func (s *Server) loadGroup(number string) (hunt.Group, error) {
+// loadGroup returns a hunt group and its settings.
+func (s *Server) loadGroup(number string) (hunt.Group, *store.HuntGroup, error) {
 	g, err := s.store.GetHuntGroupByNumber(number)
 	if err != nil {
-		return hunt.Group{}, err
+		return hunt.Group{}, nil, err
 	}
 	if g == nil || !g.Enabled {
-		return hunt.Group{}, errNoGroup
+		return hunt.Group{}, nil, errNoGroup
 	}
 	members, err := s.store.HuntMembers(g.ID)
 	if err != nil {
-		return hunt.Group{}, err
+		return hunt.Group{}, nil, err
 	}
 	return hunt.Group{
 		Members:     members,
 		Strategy:    g.Strategy,
 		RingTimeout: time.Duration(g.RingTimeoutSeconds) * time.Second,
-	}, nil
-}
-
-func (s *Server) huntGroup(in *diago.DialogServerSession, number string) (hunt.Group, bool) {
-	g, err := s.loadGroup(number)
-	switch {
-	case errors.Is(err, errNoGroup):
-		_ = in.Respond(sip.StatusNotFound, "Not Found", nil)
-	case err != nil:
-		s.log.Error("load hunt group", "number", number, "error", err)
-		_ = in.Respond(sip.StatusInternalServerError, "Error", nil)
-	}
-	return g, err == nil
+	}, g, nil
 }
 
 // ringable drops the members that cannot take a call now.
@@ -387,24 +437,15 @@ func (s *Server) ringable(members []string, caller string) []string {
 	return out
 }
 
-func (s *Server) handleHunt(ctx context.Context, in *diago.DialogServerSession, number string, opts call.ConnectOpts) error {
-	g, ok := s.huntGroup(in, number)
-	if !ok {
-		return nil
-	}
-	return s.connectGroup(ctx, in, g, opts, opts.CallerExt)
-}
-
-// connectGroup rings a group and bridges the caller with whoever answers. callback
-// is remembered as the member's last caller.
-func (s *Server) connectGroup(ctx context.Context, in *diago.DialogServerSession, g hunt.Group, opts call.ConnectOpts, callback string) error {
-	if len(g.Members) > 0 && len(s.filterDND(g.Members)) == 0 {
+// connectGroup rings a group and bridges the caller with whoever answers.
+func (s *Server) connectGroup(ctx context.Context, in *diago.DialogServerSession, g hunt.Group, d delivery) error {
+	opts := d.opts
+	if len(g.Members) > 0 && len(s.filterDND(g.Members)) == 0 && d.fallback == "" && d.mailbox == "" && d.next == "" {
 		return s.ringUnanswered(ctx, in)
 	}
 	g.Members = s.ringable(g.Members, opts.CallerExt)
 	if len(g.Members) == 0 {
-		s.unavailable(ctx, in)
-		return nil
+		return s.giveUp(ctx, in, d, offline)
 	}
 	_ = in.Trying()
 	ring := call.NewRinger(ctx, in, s.toneProfile(), s.log)
@@ -415,10 +456,9 @@ func (s *Server) connectGroup(ctx context.Context, in *diago.DialogServerSession
 		if ctx.Err() != nil {
 			return call.ErrCallerGone
 		}
-		call.PlayBusyThenHangup(ctx, in, s.toneProfile(), s.log)
-		return err
+		return errors.Join(s.giveUp(ctx, in, d, noAnswer), err)
 	}
-	if err := s.store.SetLastCaller(ext, callback); err != nil {
+	if err := s.store.SetLastCaller(ext, d.callback); err != nil {
 		s.log.Warn("record last caller", "error", err)
 	}
 	opts.CalleeExt = ext
@@ -467,9 +507,9 @@ func (s *Server) handlePaging(ctx context.Context, in *diago.DialogServerSession
 
 // recordCall logs a call to an extension and remembers it for call return. It runs
 // when the call is placed, so missed calls can be returned too.
-func (s *Server) recordCall(callerExt, calleeExt string) {
+func (s *Server) recordCall(callerExt, calleeExt string) int64 {
 	if callerExt == "" || calleeExt == "" {
-		return
+		return 0
 	}
 	if err := s.store.SetLastDialed(callerExt, calleeExt); err != nil {
 		s.log.Warn("record last dialed", "error", err)
@@ -481,7 +521,7 @@ func (s *Server) recordCall(callerExt, calleeExt string) {
 	if e, ok := s.extensions()[callerExt]; ok {
 		name = e.DisplayName
 	}
-	s.logCall(callerExt, calleeExt, name, "internal", "", "")
+	return s.logCall(callerExt, calleeExt, name, "internal", "", "")
 }
 
 // callLog times one call from its INVITE and logs a summary when it is over.
@@ -496,6 +536,23 @@ type callLog struct {
 	ringing bool // the route rings a phone, so "answered" means somebody picked up
 
 	answeredAt atomic.Int64 // unix nanos when the callee answered; 0 if never
+	id         atomic.Int64 // entry in the store's call log, 0 if none
+	result     atomic.Value // string: set if the call ended otherwise than answered or not
+}
+
+// linkLog connects a call with its entry in the store's call log, which is completed
+// when the call ends.
+func (s *Server) linkLog(in *diago.DialogServerSession, id int64) {
+	if v, ok := s.callLogs.Load(in.ID); ok && id != 0 {
+		v.(*callLog).id.Store(id)
+	}
+}
+
+// setResult records how a call is ending, for the call log.
+func (s *Server) setResult(in *diago.DialogServerSession, result string) {
+	if v, ok := s.callLogs.Load(in.ID); ok {
+		v.(*callLog).result.Store(result)
+	}
 }
 
 // ringsPhone reports whether a route connects the caller to a phone that can be
@@ -550,6 +607,35 @@ func (cl *callLog) end() {
 	if res := cl.in.Dialog.InviteResponse; res != nil && res.StatusCode >= 300 {
 		attrs = append(attrs, "status", res.StatusCode)
 	}
+	cl.finish(now)
 	attrs = append(attrs, "call_id", cl.in.ID)
 	cl.s.log.Info("call ended", attrs...)
+}
+
+// finish completes the entry in the store's call log.
+func (cl *callLog) finish(now time.Time) {
+	id := cl.id.Load()
+	if id == 0 {
+		return
+	}
+	result, _ := cl.result.Load().(string)
+	since := cl.start
+	if at := cl.answeredAt.Load(); at != 0 {
+		since = time.Unix(0, at)
+		if result == "" {
+			result = store.ResultAnswered
+		}
+	} else if result == "" {
+		result = store.ResultUnanswered
+		if res := cl.in.Dialog.InviteResponse; !cl.ringing && (res == nil || res.StatusCode < 300) {
+			result = store.ResultAnswered // by the PBX itself: conference, page, menu
+		}
+	}
+	seconds := 0
+	if result == store.ResultAnswered || result == store.ResultVoicemail {
+		seconds = int(now.Sub(since).Round(time.Second) / time.Second)
+	}
+	if err := cl.s.store.FinishCall(id, result, seconds); err != nil {
+		cl.s.log.Warn("call log", "error", err)
+	}
 }

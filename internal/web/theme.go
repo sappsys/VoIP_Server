@@ -9,7 +9,7 @@ const baseCSS = `
   --font: system-ui, "Segoe UI Variable", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
 }
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; scroll-padding-top: 6rem; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; scroll-padding-top: 9.5rem; }
 body {
   margin: 0;
   min-height: 100vh;
@@ -91,9 +91,10 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .topbar-inner {
   display: flex;
   align-items: center;
-  gap: 1.5rem;
-  min-height: 64px;
-  padding-top: env(safe-area-inset-top);
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  padding-top: calc(.7rem + env(safe-area-inset-top));
+  padding-bottom: .6rem;
 }
 .topbar-brand { display: flex; align-items: center; gap: .7rem; flex: none; }
 .brand-icon { display: block; width: 34px; height: 34px; }
@@ -103,8 +104,10 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   display: flex;
   align-items: center;
   gap: .15rem;
+  order: 3;
+  flex-wrap: wrap;
+  width: 100%;
   min-width: 0;
-  margin-left: auto;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -122,6 +125,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .topbar-nav a[aria-current] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 .topbar-nav a:focus-visible { outline-offset: -3px; }
 .topbar-logout { flex: none; margin: 0; }
+.mode-form { margin-left: auto !important; }
 .btn-signout { min-height: 34px; padding: .3rem .95rem; font-size: .85rem; color: var(--text); background: var(--fill); }
 .btn-signout:hover { background: var(--fill-hover); }
 
@@ -201,10 +205,21 @@ tbody tr:hover { background: var(--surface-2); }
 .stack-form input[type="file"] { max-width: 460px; }
 .inline-form { display: inline-flex; margin: 0; }
 .row-actions { display: flex; flex-wrap: nowrap; gap: .5rem; align-items: center; white-space: nowrap; }
-.inline-form-row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin: 0; }
+.inline-form-row { display: flex; flex-wrap: wrap; gap: .6rem .8rem; align-items: flex-end; margin: 0; }
+.inline-form-row label { display: flex; flex-direction: column; gap: .25rem; flex: 1 1 170px; max-width: 260px; color: var(--muted); font-size: .8rem; }
+.inline-form-row label input, .inline-form-row label select { width: 100%; max-width: none; flex: none; }
+.form-heading { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .2rem .8rem; align-items: baseline; margin: .9rem 0 0; font-size: 1rem; font-weight: 650; }
+.form-heading .cell-detail { font-weight: 400; }
+.greeting { display: flex; flex-wrap: wrap; gap: .8rem; align-items: center; }
+.greeting-form, .status-meta + .form-stack { margin-top: 1.4rem; }
+.pager { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+.alert-banner { margin: 0; }
+.alert-banner a { font-weight: 600; }
 .inline-form-row input, .inline-form-row select { width: auto; min-width: 150px; max-width: 260px; flex: 1 1 150px; min-height: 36px; padding: .35rem .75rem; font-size: .88rem; }
 /* All extensions: there is no target to enter. */
-.inline-form-row:has(option[value="all"]:checked) .route-target { display: none; }
+/* The box for another number. Browsers without :not(:has()) always show it. */
+select:not(:has(option[value="other"]:checked)) + .dest-other { display: none; }
+.field .dest-other { margin-top: .4rem; }
 .check-field { display: flex; width: fit-content; align-items: center; gap: .75rem; font-size: .93rem; cursor: pointer; }
 input[type="checkbox"] {
   appearance: none;
@@ -322,12 +337,10 @@ code { padding: .12rem .4rem; font-size: .87em; background: var(--fill); border-
 .status-meta { margin: 0; color: var(--muted); font-size: .9rem; }
 #status-live { display: flex; flex-direction: column; gap: 1.5rem; }
 
-@media (max-width: 1420px) {
-  .topbar-inner { flex-wrap: wrap; gap: .5rem 1rem; padding-top: calc(.7rem + env(safe-area-inset-top)); padding-bottom: .6rem; }
-  .topbar-logout { margin-left: auto; }
-  .topbar-nav { order: 3; width: 100%; margin: 0; }
-}
 @media (max-width: 640px) {
+  /* One line that scrolls, with the current tab where it can be seen. */
+  .topbar-nav { flex-wrap: nowrap; }
+  .topbar-nav a[aria-current] { order: -1; }
   .topbar-inner, .page { padding-left: max(1rem, env(safe-area-inset-left)); padding-right: max(1rem, env(safe-area-inset-right)); }
   .page { gap: 1.1rem; padding-top: 1.6rem; }
   .panel-head { padding: 1.1rem 1.1rem 0; }

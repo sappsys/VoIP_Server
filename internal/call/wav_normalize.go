@@ -222,6 +222,21 @@ func loadAudio8k(path string) ([]int16, error) {
 		return c.samples, nil
 	}
 
+	samples, err := decodeAudio8k(path)
+	if err != nil {
+		return nil, err
+	}
+	audioCache.Lock()
+	defer audioCache.Unlock()
+	if audioCache.clips == nil || len(audioCache.clips) >= audioCacheMax {
+		audioCache.clips = make(map[string]cachedClip)
+	}
+	audioCache.clips[path] = cachedClip{st.ModTime(), st.Size(), samples}
+	return samples, nil
+}
+
+// decodeAudio8k is loadAudio8k without the cache, for files played once.
+func decodeAudio8k(path string) ([]int16, error) {
 	load := loadWavPCMForCodec
 	if isMP3Path(path) {
 		load = loadMP3PCMForCodec
@@ -237,11 +252,5 @@ func loadAudio8k(path string) ([]int16, error) {
 	if len(samples) == 0 {
 		return nil, fmt.Errorf("%s contains no audio", path)
 	}
-	audioCache.Lock()
-	defer audioCache.Unlock()
-	if audioCache.clips == nil || len(audioCache.clips) >= audioCacheMax {
-		audioCache.clips = make(map[string]cachedClip)
-	}
-	audioCache.clips[path] = cachedClip{st.ModTime(), st.Size(), samples}
 	return samples, nil
 }

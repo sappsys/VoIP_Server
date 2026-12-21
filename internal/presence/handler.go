@@ -31,6 +31,9 @@ type Handler struct {
 	domain       string
 	port         int // SIP port advertised in Contact
 	resolve      StateResolver
+	mailbox      MailboxCounter
+	account      string               // number that opens a mailbox, for the phone's voicemail key
+	lightAt      map[string]time.Time // when OnRegistered last updated a phone
 	subs         *SubscriptionStore
 	client       *sipgo.Client
 	notifyClient *sipgo.Client
@@ -129,7 +132,9 @@ func (h *Handler) RunBackground(ctx context.Context) {
 // not wait for the watchers: one that is offline must not delay the others.
 func (h *Handler) NotifyExtension(ext string) {
 	for _, sub := range h.subs.ForWatched(ext) {
-		go h.notifySubscription(sub, "active")
+		if sub.Event != eventMWI {
+			go h.notifySubscription(sub, "active")
+		}
 	}
 }
 
@@ -167,7 +172,16 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 	}
 
 	event := eventValue(req)
-	if event != "" && event != "presence" {
+	mwi := event == eventMWI
+	if mwi && watched != watcher {
+		// Phones name either themselves or the voicemail number.
+		if router.RouteDial(watched, h.features).Kind != router.KindVoicemail {
+			_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusForbidden, "Forbidden", nil))
+			return
+		}
+		watched = watcher
+	}
+	if event != "" && event != "presence" && !mwi {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 489, "Bad Event", nil))
 		return
 	}
@@ -204,7 +218,7 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 		sub := h.subs.Remove(callID, fromTag)
 		res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 		res.AppendHeader(sip.NewHeader("Expires", "0"))
-		res.AppendHeader(h.contact(watched))
+		res.AppendHeader(h.contact(req.To().Address.User))
 		_ = tx.Respond(res)
 		if sub != nil {
 			h.notifySubscription(sub, "terminated;reason=timeout")
@@ -235,9 +249,13 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 		Watcher:       watcher,
 		Watched:       watched,
 		Event:         "presence",
+		LocalUser:     req.To().Address.User,
 		Expires:       time.Now().Add(expiry),
 		NotifyContact: contact.Address,
 		NotifyDest:    notifyDest,
+	}
+	if mwi {
+		sub.Event = eventMWI
 	}
 	h.subs.Upsert(sub)
 
@@ -249,7 +267,7 @@ func (h *Handler) handleSubscribe(req *sip.Request, tx sip.ServerTransaction) {
 		to.Params.Add("tag", sub.LocalToTag)
 	}
 	res.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(int(expiry.Seconds()))))
-	res.AppendHeader(h.contact(watched))
+	res.AppendHeader(h.contact(req.To().Address.User))
 	_ = tx.Respond(res)
 
 	h.notifySubscription(sub, "active")
@@ -278,7 +296,7 @@ func (h *Handler) notifySubscription(sub *Subscription, subState string) {
 	req.SetDestination(dest)
 
 	from := &sip.FromHeader{
-		Address: sip.Uri{User: sub.Watched, Host: h.domain},
+		Address: sip.Uri{User: sub.LocalUser, Host: h.domain},
 		Params:  sip.NewParams(),
 	}
 	from.Params.Add("tag", sub.LocalToTag)
@@ -291,15 +309,20 @@ func (h *Handler) notifySubscription(sub *Subscription, subState string) {
 	req.AppendHeader(to)
 	req.AppendHeader(sip.NewHeader("Call-ID", sub.CallID))
 	req.AppendHeader(&sip.CSeqHeader{SeqNo: sub.cseq.Add(1), MethodName: sip.NOTIFY})
-	req.AppendHeader(h.contact(sub.Watched))
+	req.AppendHeader(h.contact(sub.LocalUser))
 	req.AppendHeader(sip.NewHeader("Event", sub.Event))
 	if expiresIn > 0 && strings.HasPrefix(subState, "active") {
 		subState = fmt.Sprintf("active;expires=%d", int(expiresIn.Seconds()))
 	}
 	req.AppendHeader(sip.NewHeader("Subscription-State", subState))
-	req.AppendHeader(sip.NewHeader("Content-Type", "application/pidf+xml"))
-	entity := entityURI(sub.Watched, h.domain)
-	req.SetBody(pidfXML(entity, sub.Watched, state.Basic, state.DisplayName))
+	if sub.Event == eventMWI {
+		req.AppendHeader(sip.NewHeader("Content-Type", mwiContentType))
+		req.SetBody(h.mwiBody(sub.Watched))
+	} else {
+		req.AppendHeader(sip.NewHeader("Content-Type", "application/pidf+xml"))
+		entity := entityURI(sub.Watched, h.domain)
+		req.SetBody(pidfXML(entity, sub.Watched, state.Basic, state.DisplayName))
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()

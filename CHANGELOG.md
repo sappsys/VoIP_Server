@@ -6,7 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with
 an `alpha` or `beta` prerelease suffix.
 
-## [Unreleased]
+## [v0.2.4beta] - 2026-12-21
+
+### Added
+
+- How often the Dashboard and Status pages refresh can be chosen on the Settings page: every 1, 2, 5, 10, 30 or 60 seconds, or off. Saved per user account; 5 seconds stays the default
+- Multicast paging in the formats of different phones: basic (plain RTP, all makes), Yealink, Grandstream and Polycom channels, Polycom push-to-talk and Linksys/Cisco SPA. Chosen per group on the Paging page, which offers the channels those phones have
+- Callers of a multicast page hear a beep when the phones are ready, and again if their own phone stops sending sound in the first seconds, as some apps do while they start the microphone
+- Voicemail for each extension: a greeting (recorded on the phone, from the web UI, or uploaded), `*70` to listen, a message light on the phones (MWI), and a Voicemail page with playback. A PIN opens the mailbox from other phones and from outside. Users who are not administrators see only the mailbox of the extension set in their account
+- Shared voicemail for hunt groups: takes the calls nobody in the group answers, lights the message light of every member, and opens from any phone with `*70` and the group's number, e.g. `*70500`. An optional PIN limits it to members
+- Call forwarding: always, when busy, on no answer and when the phone is offline, to an extension, a group or an outside number. Set with `*72` to `*76` or on the Extensions page. How long the phone rings can be set per extension
+- Login protection: an address that fails to log in 10 times in 10 minutes, as a phone or on the web pages, is blocked for an hour. The limits, exceptions and the list of blocked addresses are on the new Security page
+- Limits on the outside numbers an extension can call: none, only some or all except some. They apply to forwarding and transfers too. Emergency numbers always work
+- Opening hours with a weekly timetable, holidays and a manual open/closed switch. Each trunk's route has a destination for calls while closed
+- Blocked callers: numbers, beginnings of numbers and withheld numbers, with a Block button in the call log
+- Menus ("press 1 for…") on 700–799, with an optional direct dial of extensions
+- Unanswered calls to a hunt group or from a trunk can go to another number
+- Calls page: search the call log by number, name, date, direction and result, and export it as CSV. The log now has the result and length of each call
+- Call recording, per extension or with `*68` during a call. Both parties hear an announcement first, unless it is switched off. Recordings are deleted after 90 days by default
+- An alert when a trunk goes down and when it is back: on the web pages, as a text message to phones, and to a webhook
+- Multicast paging groups can use G.722 instead of G.711 µ-law. Phones play a basic page only in the codec they are set to. Existing groups stay on G.711 µ-law
+- Emergency numbers (999, 112, 911) can be dialled without a trunk prefix. The Trunks page chooses which trunk they use; if it is down, they go over the first enabled trunk that is not
+
+### Changed
+
+- The web UI's navigation has a line of its own under the title
+- Backups include voicemail and menu greetings; voicemail messages are optional
+
+### Fixed
+
+- A number chosen for a trunk's route, a hunt group, a menu or a forwarding could only be set back to the default by emptying the field, and the list then hid the other choices. These are dropdowns now, with the default first and "Another number…" last
+- The trunk form accepted dial prefixes that never worked, such as 9. The prefix is now chosen from the unused numbers 90–99
+- The Channel of a multicast paging group had no effect: pages always went out as plain RTP (channel 0), so phones listening on another channel ignored them. Existing groups with a channel now use the Yealink format
+- A multicast page stopped while the caller's phone sent nothing during silence; silence is sent instead
 
 ## [v0.2.3beta] - 2026-12-21
 

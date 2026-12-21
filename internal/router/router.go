@@ -21,6 +21,14 @@ const (
 	KindParkRetrieve
 	KindDNDActivate
 	KindDNDDeactivate
+	KindAttendant
+	KindVoicemail      // Target: mailbox, empty for the caller's own
+	KindVoicemailLeave // Target: mailbox
+	KindForwardAlways  // Target: number, empty to stop
+	KindForwardBusy
+	KindForwardNoAnswer
+	KindForwardOffline
+	KindForwardCancel
 )
 
 var kindNames = [...]string{
@@ -37,6 +45,15 @@ var kindNames = [...]string{
 	KindParkRetrieve:  "park-retrieve",
 	KindDNDActivate:   "dnd-on",
 	KindDNDDeactivate: "dnd-off",
+
+	KindAttendant:       "attendant",
+	KindVoicemail:       "voicemail",
+	KindVoicemailLeave:  "voicemail-leave",
+	KindForwardAlways:   "forward-always",
+	KindForwardBusy:     "forward-busy",
+	KindForwardNoAnswer: "forward-no-answer",
+	KindForwardOffline:  "forward-offline",
+	KindForwardCancel:   "forward-cancel",
 }
 
 // String names the kind for logs.
@@ -63,18 +80,35 @@ type FeatureCodes struct {
 	ParkRetrieve  string
 	DNDActivate   string
 	DNDDeactivate string
+
+	Voicemail       string
+	VoicemailLeave  string
+	ForwardAlways   string
+	ForwardCancel   string
+	ForwardBusy     string
+	ForwardNoAnswer string
+	ForwardOffline  string
+	Record          string // only keyed during a call
 }
 
 // DefaultFeatureCodes returns built-in star code defaults.
 func DefaultFeatureCodes() FeatureCodes {
 	return FeatureCodes{
-		Redial:        "*66",
-		CallReturn:    "*69",
-		Transfer:      "*77",
-		Park:          "*85",
-		ParkRetrieve:  "*86",
-		DNDActivate:   "*78",
-		DNDDeactivate: "*79",
+		Redial:          "*66",
+		CallReturn:      "*69",
+		Transfer:        "*77",
+		Park:            "*85",
+		ParkRetrieve:    "*86",
+		DNDActivate:     "*78",
+		DNDDeactivate:   "*79",
+		Voicemail:       "*70",
+		VoicemailLeave:  "*71",
+		ForwardAlways:   "*72",
+		ForwardCancel:   "*73",
+		ForwardBusy:     "*74",
+		ForwardNoAnswer: "*75",
+		ForwardOffline:  "*76",
+		Record:          "*68",
 	}
 }
 
@@ -100,6 +134,25 @@ func RouteDial(dial string, fc FeatureCodes) Route {
 			return Route{Kind: KindDNDActivate}
 		case fc.DNDDeactivate:
 			return Route{Kind: KindDNDDeactivate}
+		}
+		for _, c := range []struct {
+			code string
+			kind Kind
+		}{
+			{fc.Voicemail, KindVoicemail},
+			{fc.VoicemailLeave, KindVoicemailLeave},
+			{fc.ForwardAlways, KindForwardAlways},
+			{fc.ForwardBusy, KindForwardBusy},
+			{fc.ForwardNoAnswer, KindForwardNoAnswer},
+			{fc.ForwardOffline, KindForwardOffline},
+			{fc.ForwardCancel, KindForwardCancel},
+		} {
+			rest, ok := strings.CutPrefix(dial, c.code)
+			if c.code == "" || !ok ||
+				c.kind == KindForwardCancel && rest != "" || c.kind == KindVoicemailLeave && rest == "" {
+				continue
+			}
+			return Route{Kind: c.kind, Target: rest}
 		}
 		if fc.ParkRetrieve != "" && strings.HasPrefix(dial, fc.ParkRetrieve) && len(dial) > len(fc.ParkRetrieve) {
 			slot := strings.TrimPrefix(dial, fc.ParkRetrieve)
@@ -130,6 +183,9 @@ func RouteDial(dial string, fc FeatureCodes) Route {
 		}
 		if n >= 600 && n <= 699 {
 			return Route{Kind: KindConference, Target: dial}
+		}
+		if n >= 700 && n <= 799 {
+			return Route{Kind: KindAttendant, Target: dial}
 		}
 	}
 

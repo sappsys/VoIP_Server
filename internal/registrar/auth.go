@@ -65,6 +65,9 @@ func (r *Registrar) Authenticate(req *sip.Request, extension string) (ok bool, r
 		return false, sip.NewResponseFromRequest(req, sip.StatusForbidden, "Forbidden", nil)
 	}
 	d := r.digest.authorize(req, r.realm, extension, ext.Password)
+	if d.wrongPassword {
+		r.authFailed(req.Source(), extension)
+	}
 	return d.outcome == authOK, d.res
 }
 

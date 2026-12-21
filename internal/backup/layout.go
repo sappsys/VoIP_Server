@@ -8,6 +8,13 @@ import (
 
 const FormatVersion = 1
 
+// Where greetings and messages are in an archive.
+const (
+	voicemailRel = "voicemail"
+	menusRel     = "menus"
+	greetingFile = "greeting.wav"
+)
+
 // Layout holds resolved on-disk paths for backup and restore.
 type Layout struct {
 	CfgDir        string
@@ -23,6 +30,7 @@ type Layout struct {
 	MOHRel        string // e.g. assets/moh
 	PhonebookRel  string // e.g. phonebook
 	TrunksRel     string // e.g. trunks
+	Audio         config.AudioPaths
 }
 
 // LayoutFrom resolves paths relative to the directory containing config.toml.
@@ -65,6 +73,7 @@ func LayoutFrom(cfgDir, cfgPath string, cfg *config.Config) Layout {
 
 	return Layout{
 		CfgDir:        cfgDir,
+		Audio:         cfg.AudioPaths(cfgDir),
 		TrunksDir:     trunksDir,
 		TrunksRel:     rel(trunksRelCfg),
 		ConfigPath:    cfgPath,

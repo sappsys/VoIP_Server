@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/emiago/diago"
 	diagomedia "github.com/emiago/diago/media"
@@ -15,6 +17,7 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/call"
 	"github.com/sappsys/VoIP_Server/internal/conference"
 	"github.com/sappsys/VoIP_Server/internal/config"
+	"github.com/sappsys/VoIP_Server/internal/guard"
 	"github.com/sappsys/VoIP_Server/internal/hunt"
 	mediacodecs "github.com/sappsys/VoIP_Server/internal/media"
 	"github.com/sappsys/VoIP_Server/internal/media/tones"
@@ -29,24 +32,29 @@ import (
 )
 
 type Server struct {
-	cfgDir   string
-	extDir   string
-	store    *store.Store
-	reg      *registrar.Registrar
-	calls    *call.Manager
-	registry *call.Registry
-	callLogs sync.Map // caller dialog ID -> *callLog, while the call lasts
-	park     *call.ParkLot
-	hunt     *hunt.Handler
-	conf     *conference.Manager
-	trunk    *trunk.Handler
-	paging   *paging.Handler
-	msgs     *message.Handler
-	presence *presence.Handler
-	bridge   *call.BridgePair
-	dg       *diago.Diago
-	ua       *sipgo.UserAgent
-	log      *slog.Logger
+	cfgDir     string
+	extDir     string
+	store      *store.Store
+	reg        *registrar.Registrar
+	calls      *call.Manager
+	registry   *call.Registry
+	callLogs   sync.Map // caller dialog ID -> *callLog, while the call lasts
+	recordings sync.Map // *recording.Writer -> *activeRecording
+	guard      *guard.Guard
+	pins       pinGuard
+	trunksDown atomic.Pointer[[]string]
+	calling    sync.WaitGroup // calls being handled
+	park       *call.ParkLot
+	hunt       *hunt.Handler
+	conf       *conference.Manager
+	trunk      *trunk.Handler
+	paging     *paging.Handler
+	msgs       *message.Handler
+	presence   *presence.Handler
+	bridge     *call.BridgePair
+	dg         *diago.Diago
+	ua         *sipgo.UserAgent
+	log        *slog.Logger
 
 	testDialer     call.Dialer // when set, used instead of dg for outbound INVITE (tests)
 	testRingCaller func(ctx context.Context, in *diago.DialogServerSession) error
@@ -153,9 +161,20 @@ func New(cfg *config.Config, cfgDir, extDir string, exts map[string]*config.Exte
 		ua:       ua,
 		log:      log,
 	}
+	s.guard = guard.New(guard.Limits{})
+	s.guard.OnBlock = func(b guard.Block) {
+		log.Warn("address blocked after failed logins", "service", b.Service, "address", b.Addr, "failures", b.Tries, "user", b.Last, "until", b.Until.Format(time.DateTime))
+	}
+	if err := s.ApplyOptions(); err != nil {
+		ua.Close()
+		return nil, err
+	}
 	s.registry.OnRegister = s.callBridged
 	s.bridge = &call.BridgePair{Log: log, Registry: s.registry, Calls: s.calls, Tones: toneProfile}
 	s.bridge.InCallDigits = s.inCallDigits
+	s.bridge.OnAnswered, s.bridge.OnEnded = s.callAnswered, s.callEnded
+	reg.SetGuard(func(source, user string) { s.guard.Fail(guard.Phone, source, user) },
+		func(source string) bool { _, blocked := s.guard.Blocked(guard.Phone, source); return blocked })
 	s.dg = diago.NewDiago(ua, append(dgOpts, diago.WithReferHandler(s.handleRefer))...)
 	// diago installs handlers of its own; these have to replace them.
 	reg.Attach(srv)
@@ -163,8 +182,12 @@ func New(cfg *config.Config, cfgDir, extDir string, exts map[string]*config.Exte
 	s.presence.SetStateResolver(s.presenceState)
 	s.presence.Attach(srv)
 	s.calls.SetOnChange(s.presence.NotifyExtensions)
+	s.presence.SetMailbox(s.mailboxCount, s.features.Voicemail)
 	reg.SetOnBindingChange(s.presence.NotifyExtension)
-	reg.SetOnRefresh(msgs.OnRecipientOnline)
+	reg.SetOnRefresh(func(ext string) {
+		s.presence.OnRegistered(ext)
+		msgs.OnRecipientOnline(ext)
+	})
 	s.dg.HandleFunc(s.handleInvite)
 	return s, nil
 }
@@ -196,6 +219,7 @@ func (s *Server) ReloadConfig(cfg *config.Config) {
 	s.cfgMu.Unlock()
 	s.msgs.UpdateFeatures(cfg.Features.FeatureCodes())
 	s.presence.UpdateFeatures(cfg.Features.FeatureCodes())
+	s.presence.SetMailbox(s.mailboxCount, cfg.Features.FeatureCodes().Voicemail)
 	s.trunk.UpdateConfig(cfg)
 	s.calls.SetMaxCalls(cfg.Limits.MaxCalls)
 	if p, err := cfg.Tones.Profile(); err == nil {
@@ -217,6 +241,9 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.presence.RunBackground(ctx)
 	s.reg.RunBackground(ctx, client)
 	s.trunk.RunBackground(ctx, s.dg, s.ua)
+	s.removeUnfinished()
+	go s.watchTrunks(ctx)
+	go s.housekeeping(ctx)
 	cfg := s.config()
 	if cfg.NAT.STUNEnabled {
 		go func() {
@@ -282,6 +309,14 @@ func (s *Server) HangupAll() {
 func (s *Server) Close() error {
 	s.ua.Close()
 	s.reg.Close()
+	// Calls that have just been ended are still saving messages and recordings.
+	done := make(chan struct{})
+	go func() { s.calling.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		s.log.Warn("calls still ending at shutdown")
+	}
 	return nil
 }
 

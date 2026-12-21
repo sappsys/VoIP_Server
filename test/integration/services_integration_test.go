@@ -3,7 +3,9 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"strconv"
@@ -16,6 +18,8 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/pion/rtp"
 	"github.com/sappsys/VoIP_Server/internal/config"
+	"github.com/sappsys/VoIP_Server/internal/media/pcmcodec"
+	"github.com/sappsys/VoIP_Server/internal/paging"
 	"github.com/sappsys/VoIP_Server/internal/store"
 )
 
@@ -149,8 +153,14 @@ func TestREQ_PBX_PagingNobodyThere(t *testing.T) {
 	noCallsLeft(t, pbx)
 }
 
-// REQ-PBX-4: multicast paging sends G.711 RTP to the group address.
+// REQ-PBX-4: multicast paging sends the caller's voice to the group address in the
+// codec chosen for the group.
 func TestREQ_PBX_MulticastPaging(t *testing.T) {
+	t.Run("pcmu", func(t *testing.T) { multicastPage(t, "", media.CodecAudioUlaw) })
+	t.Run("g722", func(t *testing.T) { multicastPage(t, store.PageCodecG722, media.CodecAudioG722) })
+}
+
+func multicastPage(t *testing.T, setting string, codec media.Codec) {
 	lo, err := net.InterfaceByIndex(1)
 	if err != nil {
 		t.Skip("no loopback interface")
@@ -162,7 +172,7 @@ func TestREQ_PBX_MulticastPaging(t *testing.T) {
 	}
 	defer conn.Close()
 	pbx := startPBX(t, pbxOptions{
-		Paging: []pagingSpec{{Code: "82", Mode: "multicast", Addr: group.String()}},
+		Paging: []pagingSpec{{Code: "82", Mode: "multicast", Addr: group.String(), Codec: setting}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -171,28 +181,157 @@ func TestREQ_PBX_MulticastPaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = startProbe(ctx, t, "111", out, toneA)
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 1500)
-	var last rtp.Packet
-	for i := 0; i < 20; i++ {
+	probe := startProbe(ctx, t, "111", out, toneA)
+	dec, err := pcmcodec.New(codec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(within time.Duration) (rtp.Packet, error) {
+		var pkt rtp.Packet
+		buf := make([]byte, 1500)
+		_ = conn.SetReadDeadline(time.Now().Add(within))
 		n, err := conn.Read(buf)
 		if err != nil {
-			t.Fatalf("no multicast RTP after %d packets: %v", i, err)
+			return pkt, err
 		}
-		var pkt rtp.Packet
-		if err := pkt.Unmarshal(append([]byte(nil), buf[:n]...)); err != nil {
+		if err := pkt.Unmarshal(buf[:n]); err != nil {
 			t.Fatal(err)
 		}
-		if pkt.PayloadType != 0 || len(pkt.Payload) != 160 {
-			t.Fatalf("packet %d: pt=%d len=%d", i, pkt.PayloadType, len(pkt.Payload))
+		if pkt.PayloadType != codec.PayloadType || len(pkt.Payload) != 160 {
+			t.Fatalf("pt=%d len=%d", pkt.PayloadType, len(pkt.Payload))
+		}
+		return pkt, nil
+	}
+	var last rtp.Packet
+	var heard []float64
+	for i := 0; i < 50; i++ {
+		pkt, err := read(5 * time.Second)
+		if err != nil {
+			t.Fatalf("no multicast RTP after %d packets: %v", i, err)
 		}
 		if i > 0 && (pkt.SequenceNumber != last.SequenceNumber+1 || pkt.Timestamp != last.Timestamp+160) {
 			t.Fatalf("packet %d: seq %d->%d ts %d->%d", i, last.SequenceNumber, pkt.SequenceNumber, last.Timestamp, pkt.Timestamp)
 		}
+		pcm, err := dec.Decode(pkt.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range pcm {
+			heard = append(heard, float64(v))
+		}
+		last = pkt
+	}
+	listener := &audioProbe{window: heard[len(heard)-probeWindow:], last: time.Now()}
+	if !listener.hears(toneA) || listener.hears(toneB) {
+		t.Errorf("listeners hear %.0f at %.0f Hz, %.0f at %.0f Hz", listener.level(toneA), toneA, listener.level(toneB), toneB)
+	}
+
+	// A caller's phone that sends nothing during silence must not stop the stream:
+	// listeners would take that for the end of the page.
+	probe.pauseWriting()
+	for i := 0; i < 50; i++ {
+		pkt, err := read(200 * time.Millisecond)
+		if err != nil {
+			t.Fatal("the page stopped when the caller's phone sent nothing")
+		}
+		if pkt.SequenceNumber != last.SequenceNumber+1 || pkt.Timestamp != last.Timestamp+160 {
+			t.Fatalf("silence: seq %d->%d ts %d->%d", last.SequenceNumber, pkt.SequenceNumber, last.Timestamp, pkt.Timestamp)
+		}
 		last = pkt
 	}
 	_ = out.Hangup(ctx)
+	noCallsLeft(t, pbx)
+}
+
+// REQ-PBX-4: on channels other than 0 a page is announced, sent and ended in the group
+// paging format, as a Yealink phone does it: its channel 1 is number 26 on the network
+// and every audio frame is in the packet twice.
+func TestREQ_PBX_MulticastPagingChannel(t *testing.T) {
+	lo, err := net.InterfaceByIndex(1)
+	if err != nil {
+		t.Skip("no loopback interface")
+	}
+	group := &net.UDPAddr{IP: net.IPv4(239, 255, 71, 72), Port: freeUDPPort(t)}
+	conn, err := net.ListenMulticastUDP("udp4", lo, group)
+	if err != nil {
+		t.Skipf("multicast unavailable: %v", err)
+	}
+	defer conn.Close()
+	pbx := startPBX(t, pbxOptions{
+		Paging: []pagingSpec{{Code: "82", Mode: "multicast", Addr: group.String(), Channel: 1, Phones: paging.Yealink, Codec: store.PageCodecG722}},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p := phones(t, pbx, "111")
+	out, err := p[0].invite(ctx, "*82", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := startProbe(ctx, t, "111", out, toneA)
+	beeped := make(chan bool, 1)
+	go func() {
+		beeped <- waitFor(3*time.Second, func() bool { return caller.level(1000) > 1500 })
+	}()
+	time.AfterFunc(3*time.Second, func() { _ = out.Hangup(ctx) })
+	dec, err := pcmcodec.New(media.CodecAudioG722)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds [256]int
+	var header []byte
+	var clock uint32
+	var heard []float64
+	buf := make([]byte, 1500)
+	for kinds[0xff] < 12 {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("after %d alert, %d audio, %d end packets: %v", kinds[0x0f], kinds[0x10], kinds[0xff], err)
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		if n < 20 || pkt[1] != 26 || pkt[6] != 13 || pkt[7] == 0 {
+			t.Fatalf("header % x", pkt[:min(n, 20)])
+		}
+		if header == nil {
+			header = pkt[1:20]
+		} else if !bytes.Equal(header, pkt[1:20]) {
+			t.Fatalf("header changed: % x, % x", header, pkt[1:20])
+		}
+		kinds[pkt[0]]++
+		if pkt[0] != 0x10 {
+			if n != 20 || pkt[0] == 0x0f && kinds[0x10] > 0 {
+				t.Fatalf("packet %#x of %d bytes after %d audio packets", pkt[0], n, kinds[0x10])
+			}
+			continue
+		}
+		audio := pkt[26:]
+		if ts := binary.BigEndian.Uint32(pkt[22:26]); ts != clock+160 {
+			t.Fatalf("clock %d after %d", ts, clock)
+		} else {
+			clock = ts
+		}
+		if pkt[20] != 9 || len(audio) != 320 || !bytes.Equal(audio[:160], audio[160:]) || kinds[0xff] > 0 {
+			t.Fatalf("audio packet %d: codec %d, %d bytes", kinds[0x10], pkt[20], len(audio))
+		}
+		pcm, err := dec.Decode(audio[160:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range pcm {
+			heard = append(heard, float64(v))
+		}
+	}
+	if !<-beeped {
+		t.Error("the caller heard no beep")
+	}
+	// 3 s of voice, none of it lost to the announcement before it.
+	if kinds[0x0f] != 31 || kinds[0x10] < 140 || kinds[0x10] > 165 {
+		t.Errorf("%d alert and %d audio packets", kinds[0x0f], kinds[0x10])
+	}
+	middle := &audioProbe{window: heard[8000 : 8000+probeWindow], last: time.Now()}
+	if !middle.hears(toneA) || middle.hears(toneB) {
+		t.Errorf("listeners hear %.0f at %.0f Hz, %.0f at %.0f Hz", middle.level(toneA), toneA, middle.level(toneB), toneB)
+	}
 	noCallsLeft(t, pbx)
 }
 

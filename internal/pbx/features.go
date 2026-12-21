@@ -30,6 +30,18 @@ func (s *Server) handleFeature(ctx context.Context, in *diago.DialogServerSessio
 		s.handleDND(in, c.number, true)
 	case router.KindDNDDeactivate:
 		s.handleDND(in, c.number, false)
+	case router.KindForwardAlways, router.KindForwardBusy, router.KindForwardNoAnswer, router.KindForwardOffline, router.KindForwardCancel:
+		s.handleForward(ctx, in, c.number, route)
+	case router.KindVoicemail:
+		if s.answer(ctx, in) == nil {
+			mailbox := route.Target
+			if mailbox == "" {
+				mailbox = c.number
+			}
+			_ = s.openMailbox(ctx, in, mailbox, s.opensWithoutPIN(c.number, mailbox))
+		}
+	case router.KindVoicemailLeave:
+		_ = s.placeCall(ctx, in, c, in.ToUser(), route)
 	}
 }
 
@@ -38,7 +50,8 @@ func (s *Server) redial(ctx context.Context, in *diago.DialogServerSession, c ca
 		_ = in.Respond(sip.StatusNotFound, none, nil)
 		return
 	}
-	_ = s.placeCall(ctx, in, c, number, router.RouteDial(number, s.codes()))
+	route, _ := s.routeCall(number)
+	_ = s.placeCall(ctx, in, c, number, route)
 }
 
 // confirm answers and ends a star-code call that has done its job.
@@ -86,12 +99,14 @@ func (s *Server) handlePark(in *diago.DialogServerSession, from string) {
 	s.confirm(in)
 }
 
-// inCallDigits acts on a feature code keyed during a bridged call. Only park is
-// recognised: *85 (the configured code) keyed by an extension parks the call in
-// that extension's slot, as dialling *85 on a second line would.
+// inCallDigits acts on a feature code keyed by an extension during a bridged call:
+// *85 (the configured code) parks the call in that extension's slot, as dialling *85 on
+// a second line would, and *68 starts or stops recording it.
 func (s *Server) inCallDigits(ac *call.ActiveCall, byCaller bool, digits string) bool {
-	code := s.codes().Park
-	if code == "" || !strings.HasSuffix(digits, code) {
+	codes := s.codes()
+	park := codes.Park != "" && strings.HasSuffix(digits, codes.Park)
+	record := codes.Record != "" && strings.HasSuffix(digits, codes.Record)
+	if !park && !record {
 		return false
 	}
 	ext := ac.CalleeExt
@@ -100,6 +115,10 @@ func (s *Server) inCallDigits(ac *call.ActiveCall, byCaller bool, digits string)
 	}
 	if _, ok := s.extensions()[ext]; !ok {
 		return false // a trunk caller cannot park
+	}
+	if record {
+		go s.toggleRecording(ac, ext)
+		return true
 	}
 	// Parking stops the bridge that reported the digits: not on its goroutine.
 	go func() {

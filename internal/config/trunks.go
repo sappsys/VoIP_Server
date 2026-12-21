@@ -144,6 +144,26 @@ func DeleteTrunkFile(dir string, id int) error {
 	return os.Remove(trunkFilePath(dir, id))
 }
 
+// ValidTrunkPrefix reports whether the router sends calls with this prefix to a trunk.
+func ValidTrunkPrefix(p string) bool { return len(p) == 2 && p >= "90" && p <= "99" }
+
+// FreeTrunkPrefixes returns the dial prefixes that no trunk other than except uses.
+func (c *Config) FreeTrunkPrefixes(except int) []string {
+	used := map[string]bool{}
+	for _, t := range c.Trunks {
+		if t.ID != except {
+			used[t.Prefix] = true
+		}
+	}
+	var free []string
+	for n := 90; n <= 99; n++ {
+		if p := strconv.Itoa(n); !used[p] {
+			free = append(free, p)
+		}
+	}
+	return free
+}
+
 // NextTrunkID returns an ID no trunk uses yet. IDs are never reused while the
 // trunk exists, so its inbound route stays with it.
 func (c *Config) NextTrunkID() int {

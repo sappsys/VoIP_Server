@@ -113,7 +113,7 @@ func TestOnlyStatusPageRefreshes(t *testing.T) {
 
 func TestStatusFragmentIsPartialHTML(t *testing.T) {
 	s, _, _ := testWebServer(t)
-	body := s.statusLiveHTML(pbx.StatusReport{}, nil, "")
+	body := s.statusLiveHTML(pbx.StatusReport{}, nil, "", false)
 	if strings.Contains(body, "<!DOCTYPE html>") || strings.Contains(body, `<main class="page">`) {
 		t.Fatalf("fragment must not include layout:\n%s", body)
 	}

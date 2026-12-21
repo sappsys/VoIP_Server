@@ -21,10 +21,11 @@ import (
 const maxMOHUpload = 100 << 20
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
-	body := pageHeader("Settings", "How these pages look, and the music callers hear on hold.") + lookPanel(s.look(r))
+	body := pageHeader("Settings", "How these pages look and refresh, call recording, alerts, and the music callers hear on hold.") +
+		lookPanel(s.look(r)) + refreshPanel(s.refreshSeconds(r))
 	head := ""
 	if s.isAdmin(r) {
-		body += s.mohPanels()
+		body += s.optionPanels() + s.mohPanels()
 		head = playlistScript
 	}
 	s.renderWithHead(w, r, body, head)

@@ -6,6 +6,7 @@ import (
 	"html"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	numbers := s.destinations()
 	var rows string
 	cols := 12
 	for _, t := range cfg.Trunks {
@@ -58,10 +60,11 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 		if admin {
 			rows += fmt.Sprintf(`<tr class="subform-row"><td colspan="%d"><form class="inline-form-row" method="post" action="/trunks/route">
 <input type="hidden" name="trunk_id" value="%d">
-<select name="route_type"><option value="all" %s>All extensions</option>
-<option value="extension" %s>Extension</option><option value="group" %s>Hunt group</option></select>
-<input class="route-target" name="route_target" value="%s" placeholder="101 or 500"><button type="submit" class="btn-secondary btn-sm">Save route</button></form></td></tr>`,
-				cols, t.ID, sel(rt.RouteType, "all"), sel(rt.RouteType, "extension"), sel(rt.RouteType, "group"), html.EscapeString(rt.RouteTarget))
+<label>Calls ring%s</label>
+<label>If nobody answers%s</label><label>When closed%s</label>
+<button type="submit" class="btn-secondary btn-sm">Save route</button></form></td></tr>`,
+				cols, t.ID, numbers.choose("route_target", rt.RouteTarget, "All extensions", ""),
+				numbers.choose("no_answer", rt.NoAnswer, "Busy tone", ""), numbers.choose("closed", rt.Closed, "Same as when open", ""))
 		}
 	}
 	table := emptyState("No trunks yet.")
@@ -74,11 +77,67 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 	}
 	content := pageHeader("Trunks", "Trunks added here are stored in the trunks directory; trunks in <code>config.toml</code> are shown but changed only there. Set each trunk's inbound routing below it.") +
 		panel("Trunks", table) +
-		adminOnly(admin, trunkForm(editing))
+		adminOnly(admin, trunkForm(cfg, editing)+s.emergencyPanel(cfg))
 	s.render(w, r, content)
 }
 
-func trunkForm(editing *config.TrunkConfig) string {
+// emergencyPanel chooses the trunk that emergency calls try first.
+func (s *Server) emergencyPanel(cfg *config.Config) string {
+	numbers := strings.Join(cfg.Security.EmergencyNumbers, ", ")
+	if numbers == "" || len(cfg.Trunks) == 0 {
+		return ""
+	}
+	o, err := s.store.Options()
+	if err != nil {
+		return panel("Emergency calls", `<p class="error">`+html.EscapeString(err.Error())+`</p>`)
+	}
+	opts := `<option value="0">No preference</option>`
+	for _, t := range cfg.Trunks {
+		label := t.Name + " (" + t.Prefix + ")"
+		if !t.Enabled {
+			label += " – disabled"
+		}
+		opts += fmt.Sprintf(`<option value="%d"%s>%s</option>`, t.ID, selectedAttr(t.ID == o.EmergencyTrunk), html.EscapeString(label))
+	}
+	return panel("Emergency calls", formPost("/trunks/emergency",
+		field("Trunk for "+html.EscapeString(numbers), `<select name="trunk">`+opts+`</select>`)+
+			formActions(`<button type="submit">Save</button><span class="cell-detail">These numbers are dialled without a prefix. If this trunk is down or disabled, the call goes over the first enabled trunk that is not down. A trunk with neither registration nor keepalive is never seen as down.</span>`)))
+}
+
+func (s *Server) handleEmergencyTrunk(w http.ResponseWriter, r *http.Request) {
+	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.FormValue("trunk"))
+	if _, ok := s.config().TrunkByIDAny(id); err != nil || (id != 0 && !ok) {
+		s.saved(w, r, errors.New("that trunk no longer exists"), "")
+		return
+	}
+	err = s.updateOptions(func(o *store.Options) { o.EmergencyTrunk = id })
+	if err == nil && s.log != nil {
+		s.log.Info("emergency trunk saved", "id", id, "by", s.userName(r))
+	}
+	s.saved(w, r, err, "/trunks")
+}
+
+// prefixSelect offers the dial prefixes that are not taken. A prefix that cannot be
+// dialled (from an older version) is not offered: a working one must be chosen.
+func prefixSelect(cfg *config.Config, t config.TrunkConfig, editing bool) string {
+	free := cfg.FreeTrunkPrefixes(t.ID)
+	opts := ""
+	switch {
+	case len(free) == 0:
+		opts = `<option value="">All of 90–99 are in use</option>`
+	case editing && !slices.Contains(free, t.Prefix):
+		opts = fmt.Sprintf(`<option value="">Choose (%s does not work)</option>`, html.EscapeString(t.Prefix))
+	}
+	for _, p := range free {
+		opts += fmt.Sprintf(`<option value="%s"%s>%s</option>`, p, selectedAttr(p == t.Prefix), p)
+	}
+	return `<select name="prefix" required>` + opts + `</select>`
+}
+
+func trunkForm(cfg *config.Config, editing *config.TrunkConfig) string {
 	// New trunks register: that is how the provider learns where to send calls.
 	t := config.TrunkConfig{Transport: "udp", Register: true, Keepalive: "options", Enabled: true}
 	if editing != nil {
@@ -108,7 +167,7 @@ func trunkForm(editing *config.TrunkConfig) string {
 	return editPanel(editPanelTitle(editing != nil, "Add trunk", "Edit trunk"), formPost("/trunks/save",
 		hidden+
 			field("Name", fmt.Sprintf(`<input name="name" placeholder="Provider" required%s>`, valAttr(t.Name)))+
-			field("Dial prefix", fmt.Sprintf(`<input name="prefix" placeholder="9" required pattern="[0-9*#]+"%s>`, valAttr(t.Prefix)))+
+			field("Dial prefix", prefixSelect(cfg, t, editing != nil))+
 			field("Server", fmt.Sprintf(`<input name="server" placeholder="sip.provider.com or 203.0.113.5:5060" required%s>`, valAttr(t.Server)))+
 			field("Transport", `<select name="transport">`+opt(t.Transport, "udp", "UDP")+opt(t.Transport, "tcp", "TCP")+`</select>`)+
 			field("Username", fmt.Sprintf(`<input name="username" placeholder="account (optional)" autocomplete="off"%s>`, valAttr(t.Username)))+
@@ -117,8 +176,8 @@ func trunkForm(editing *config.TrunkConfig) string {
 			field("Keepalive", `<select name="keepalive">`+
 				opt(mode, "options", "OPTIONS ping (checks the provider, keeps NAT open)")+
 				opt(mode, "off", "Off")+`</select>`)+
-			field("Keepalive interval (s)", fmt.Sprintf(`<input name="keepalive_seconds" placeholder="default"%s>`, valAttr(ping)))+
-			field("Register expiry (s)", fmt.Sprintf(`<input name="register_expiry_seconds" placeholder="3600"%s>`, valAttr(expiry)))+
+			field("Keepalive interval (s, empty = default)", fmt.Sprintf(`<input name="keepalive_seconds" placeholder="default"%s>`, valAttr(ping)))+
+			field("Register expiry (s, empty = 3600)", fmt.Sprintf(`<input name="register_expiry_seconds" placeholder="3600"%s>`, valAttr(expiry)))+
 			field("Inbound hosts", fmt.Sprintf(`<input name="inbound_hosts" placeholder="other addresses the provider calls from, e.g. 198.51.100.0/24"%s>`, valAttr(strings.Join(t.InboundHosts, ", "))))+
 			checkField("Enabled", fmt.Sprintf(`<input type="checkbox" name="enabled" value="1"%s>`, checkedAttr(t.Enabled)))+
 			editFormActions(editing != nil, "/trunks",
@@ -217,8 +276,8 @@ func validateTrunkForm(t config.TrunkConfig) error {
 	switch {
 	case t.Name == "":
 		return errors.New("enter a name for the trunk")
-	case t.Prefix == "" || strings.Trim(t.Prefix, "0123456789*#") != "":
-		return errors.New("the dial prefix must be digits (and * or #), e.g. 9")
+	case !config.ValidTrunkPrefix(t.Prefix):
+		return errors.New("choose a dial prefix from 90 to 99")
 	case t.Server == "" || strings.ContainsAny(t.Server, " /@"):
 		return errors.New("enter the provider's server as host or host:port")
 	case t.Transport != "udp" && t.Transport != "tcp":
@@ -253,6 +312,12 @@ func (s *Server) handleTrunkDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.DeleteTrunkRoute(id); err != nil && s.log != nil {
 		s.log.Warn("delete trunk route", "id", id, "error", err)
+	}
+	// A new trunk may get the same ID; it must not inherit the preference.
+	if o, err := s.store.Options(); err == nil && o.EmergencyTrunk == id {
+		if err := s.updateOptions(func(o *store.Options) { o.EmergencyTrunk = 0 }); err != nil && s.log != nil {
+			s.log.Warn("clear emergency trunk", "id", id, "error", err)
+		}
 	}
 	if s.log != nil {
 		s.log.Info("trunk deleted", "id", id, "name", t.Name, "by", s.userName(r))
@@ -359,6 +424,12 @@ func extensionLinesTable(report pbx.StatusReport, now time.Time) string {
 		dnd := ""
 		if e.DND {
 			dnd = " " + badge("badge-warn", "dnd")
+		}
+		if e.Forward != "" {
+			dnd += " " + badge("badge-warn", "→ "+e.Forward)
+		}
+		if e.NewMessages > 0 {
+			dnd += " " + badge("badge-warn", plural(e.NewMessages, "message"))
 		}
 		rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s%s</td><td>%s</td><td>%s</td><td>%s</td><td class="cell-detail">%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td></tr>`,
 			html.EscapeString(e.Extension), html.EscapeString(e.DisplayName), state, dnd,

@@ -41,7 +41,9 @@ func (r *Ringer) Start() {
 	if r.stop != nil || r.stopped {
 		return
 	}
-	_ = r.in.Ringing()
+	if !answered(r.in) { // a menu or voicemail may have answered before
+		_ = r.in.Ringing()
+	}
 	r.stop = StartRingback(r.ctx, r.in, r.profile, r.log)
 }
 

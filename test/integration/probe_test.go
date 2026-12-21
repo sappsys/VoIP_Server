@@ -337,7 +337,7 @@ func finalNotify(t *testing.T, ch <-chan int, within time.Duration) int {
 
 func createPaging(t *testing.T, st *store.Store, p pagingSpec) {
 	t.Helper()
-	if err := st.CreatePagingGroup("Page "+p.Code, p.Code, p.Mode, p.Addr, p.Port); err != nil {
+	if err := st.CreatePagingGroup(store.PagingGroup{Name: "Page " + p.Code, Code: p.Code, Mode: p.Mode, MulticastAddress: p.Addr, Channel: p.Channel, Codec: p.Codec, Phones: p.Phones}); err != nil {
 		t.Fatal(err)
 	}
 	g, err := st.GetPagingByCode(p.Code)

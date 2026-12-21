@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/emiago/diago"
+	"github.com/sappsys/VoIP_Server/internal/media/audiobridge"
 )
 
 const holdInboundRTPWait = 2 * time.Second
@@ -127,6 +128,6 @@ var prepareLegsForBridgeHook func(a, c diago.DialogSession)
 // BridgeLegsPCM bridges two answered dialog legs exclusively via PCM transcoding.
 func BridgeLegsPCM(log *slog.Logger, a, b diago.DialogSession) (func() error, error) {
 	bp := &BridgePair{Log: log}
-	stop, _, err := bp.startTranscodingBridge(a, b, nil)
+	stop, _, err := bp.startTranscodingBridge(a, b, audiobridge.Hooks{})
 	return stop, err
 }

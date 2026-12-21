@@ -48,6 +48,8 @@ type Registrar struct {
 	optionsKeepalive    time.Duration
 	onBindingChange     func(extension string)
 	onRefresh           func(extension string)
+	onAuthFailure       func(source, user string)
+	blocked             func(source string) bool
 	store               BindingStore
 	saveMu              sync.Mutex
 	bgMu                sync.Mutex     // guards closed and bg.Add
@@ -122,6 +124,25 @@ func (r *Registrar) SetOnRefresh(fn func(extension string)) {
 	r.onRefresh = fn
 }
 
+// SetGuard registers failed to run after a login with a wrong name or password, and
+// blocked to tell whether an address may log in at all.
+func (r *Registrar) SetGuard(failed func(source, user string), blocked func(source string) bool) {
+	r.onAuthFailure, r.blocked = failed, blocked
+}
+
+// Refused reports whether requests of an extension from source are refused because
+// the address is blocked. A phone that is registered there is still let through: it
+// may share the address with the culprit.
+func (r *Registrar) Refused(extension, source string) bool {
+	return r.blocked != nil && r.blocked(source) && !r.Trusted(extension, source)
+}
+
+func (r *Registrar) authFailed(source, user string) {
+	if r.onAuthFailure != nil {
+		r.onAuthFailure(source, user)
+	}
+}
+
 // RunBackground starts registration maintenance (OPTIONS keepalive and expiry GC).
 func (r *Registrar) RunBackground(ctx context.Context, client *sipgo.Client) {
 	if client != nil && r.optionsKeepalive > 0 {
@@ -135,10 +156,20 @@ func (r *Registrar) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 	source := req.Source()
 	r.log.Debug("register request", "user", user, "source", source)
 
+	if r.Refused(user, source) {
+		r.log.Debug("register refused: address is blocked", "user", user, "source", source)
+		r.authFailed(source, user)
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusForbidden, "Forbidden", nil))
+		return
+	}
+
 	r.mu.RLock()
 	ext, ok := r.exts[user]
 	r.mu.RUnlock()
 	if !ok || !ext.Enabled {
+		if !ok {
+			r.authFailed(source, user)
+		}
 		r.log.Debug("register rejected", "user", user, "reason", "unknown_or_disabled")
 		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotFound, "Not Found", nil))
 		return
@@ -149,6 +180,9 @@ func (r *Registrar) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 	case authOK:
 		// continue below
 	case authChallenge:
+		if decision.wrongPassword {
+			r.authFailed(source, user)
+		}
 		r.log.Debug("register digest challenge", "user", user, "source", source, "reason", decision.reason)
 		if decision.res != nil {
 			_ = tx.Respond(decision.res)
@@ -244,7 +278,7 @@ func (r *Registrar) handleOptions(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 	allow := sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER, REFER, NOTIFY, INFO, UPDATE, MESSAGE, SUBSCRIBE")
-	allowEvents := sip.NewHeader("Allow-Events", "presence")
+	allowEvents := sip.NewHeader("Allow-Events", "presence, message-summary")
 	res.AppendHeader(allow)
 	res.AppendHeader(allowEvents)
 	_ = tx.Respond(res)

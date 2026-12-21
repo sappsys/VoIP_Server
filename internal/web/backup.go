@@ -39,14 +39,16 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("restored") == "1" {
 		notice = `<p class="badge badge-online">Backup restored and configuration reloaded.</p>`
 	}
-	body := pageHeader("Backup & restore", "Export or restore the full PBX configuration: <code>config.toml</code>, extensions, SQLite database, and optional MOH WAV files and static phonebook XML.") +
+	body := pageHeader("Backup & restore", "Export or restore the full PBX configuration: <code>config.toml</code>, extensions, SQLite database, greetings, and optional voicemail messages, MOH WAV files and static phonebook XML. Call recordings are not included.") +
 		notice +
-		panel("Download backup", fmt.Sprintf(`<p>Creates a <code>.tar.gz</code> archive with config, extensions, and the SQLite database.</p>
+		panel("Download backup", fmt.Sprintf(`<p>Creates a <code>.tar.gz</code> archive with config, extensions, trunks, greetings, and the SQLite database.</p>
 <form method="get" action="/backup/download" class="stack-form">
 %s
 %s
+%s
 <p><button type="submit">Download backup</button></p>
-</form>`, checkField("Include MOH WAV files", `<input type="checkbox" name="include_moh" value="1">`),
+</form>`, checkField("Include voicemail messages", `<input type="checkbox" name="include_voicemail" value="1">`),
+			checkField("Include MOH WAV files", `<input type="checkbox" name="include_moh" value="1">`),
 			checkField("Include static phonebook XML", `<input type="checkbox" name="include_phonebook" value="1">`))) +
 		panel("Restore backup", `<p>Restore replaces <strong>config.toml</strong>, all extension files, and the database. Hunt groups, conferences, paging, trunk routes, phonebook entries, and web users come from the database backup.</p>
 <form method="post" action="/backup/restore" enctype="multipart/form-data" class="stack-form">
@@ -65,6 +67,7 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 	opts := backup.ExportOptions{
 		IncludeMOH:       r.URL.Query().Get("include_moh") == "1",
 		IncludePhonebook: r.URL.Query().Get("include_phonebook") == "1",
+		IncludeVoicemail: r.URL.Query().Get("include_voicemail") == "1",
 	}
 	layout := s.backupLayout()
 	var snap func(string) error
@@ -130,5 +133,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.saved(w, r, s.reload(), "/backup?restored=1")
+	err = s.reload()
+	if err == nil && s.pbx != nil {
+		err = s.pbx.ApplyOptions()
+	}
+	s.saved(w, r, err, "/backup?restored=1")
 }

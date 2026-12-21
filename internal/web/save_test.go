@@ -39,6 +39,11 @@ func TestFormsRejectWhatCannotWork(t *testing.T) {
 		{"PIN nobody can dial", "/conferences/save", url.Values{"number": {"601"}, "pin": {"abc"}}, false},
 		{"bad multicast address", "/paging/save", url.Values{"code": {"81"}, "mode": {"multicast"}, "multicast_address": {"10.0.0.1:10000"}}, false},
 		{"multicast", "/paging/save", url.Values{"code": {"*81"}, "mode": {"multicast"}, "multicast_address": {"224.0.1.100:10000"}}, true},
+		{"bad multicast channel", "/paging/save", url.Values{"code": {"82"}, "mode": {"multicast"}, "multicast_address": {"224.0.1.100:10000"}, "phones": {"yealink"}, "channel": {"31"}}, false},
+		{"channel without phones", "/paging/save", url.Values{"code": {"82"}, "mode": {"multicast"}, "multicast_address": {"224.0.1.100:10000"}, "channel": {"1"}}, false},
+		{"unknown phones", "/paging/save", url.Values{"code": {"82"}, "mode": {"multicast"}, "multicast_address": {"224.0.1.100:10000"}, "phones": {"nokia"}}, false},
+		{"multicast channel", "/paging/save", url.Values{"code": {"83"}, "mode": {"multicast"}, "multicast_address": {"224.0.1.100:10000"}, "phones": {"yealink"}, "channel": {"30"}}, true},
+		{"bad multicast codec", "/paging/save", url.Values{"code": {"82"}, "mode": {"multicast"}, "multicast_address": {"224.0.1.100:10000"}, "codec": {"opus"}}, false},
 		{"route without target", "/trunks/route", url.Values{"trunk_id": {"1"}, "route_type": {"extension"}}, false},
 	} {
 		rr := post(t, s, cookie, tc.path, tc.form)
@@ -144,7 +149,7 @@ func TestStatusFilterSurvivesRefresh(t *testing.T) {
 	}
 	defer srv.Close()
 	s.pbx = srv
-	if html := s.statusPageHTML(`a"b&c`); !strings.Contains(html, `data-src="/status/fragment?filter=a%22b%26c"`) {
+	if html := s.statusPageHTML(`a"b&c`, 5, false); !strings.Contains(html, `data-src="/status/fragment?filter=a%22b%26c"`) {
 		t.Errorf("fragment address is broken:\n%.600s", html)
 	}
 }

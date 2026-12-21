@@ -98,8 +98,27 @@ park = "*85"
 park_retrieve = "*86"
 dnd_activate = "*78"
 dnd_deactivate = "*79"
+voicemail = "*70"         # listen to messages; *70<ext> opens another mailbox with its PIN, *70<group> that of a hunt group
+voicemail_leave = "*71"   # *71<ext> leaves a message without ringing
+forward_always = "*72"    # *72<number> switches on, *72 alone switches off
+forward_cancel = "*73"    # stops all forwarding
+forward_busy = "*74"
+forward_no_answer = "*75"
+forward_offline = "*76"
+record = "*68"            # keyed during a call: start or stop recording
 # Hanging up after dialling a number with a call on hold transfers the held party.
 transfer_on_hangup = true
+
+[voicemail]
+max_message_seconds = 180
+max_messages = 100        # per mailbox
+
+[security]
+# Country code of the PBX. Without it, 44 with UK tones. +44… and 0044… are then the same as 0….
+# country_code = "44"
+# Outside numbers that every extension can call, whatever its limits (without the trunk's prefix).
+# They can be dialled with or without the prefix, unless an extension has the same number.
+emergency_numbers = ["999", "112", "911"]
 
 # Web users. A password changed in the web UI stays until the entry here changes.
 [[web.users]]

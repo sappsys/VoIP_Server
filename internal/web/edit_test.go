@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/sappsys/VoIP_Server/internal/store"
 )
 
 func TestEditLinksOnAdminPages(t *testing.T) {
@@ -30,7 +32,7 @@ func TestEditLinksOnAdminPages(t *testing.T) {
 	}
 	_ = st.CreateHuntGroup("Sales", "500", "simultaneous", 20)
 	_ = st.CreateConference("Main", "600", "1234", 8)
-	_ = st.CreatePagingGroup("All", "80", "unicast", "", 0)
+	_ = st.CreatePagingGroup(store.PagingGroup{Name: "All", Code: "80"})
 
 	users, _ := st.ListWebUsers()
 	if len(users) == 0 {

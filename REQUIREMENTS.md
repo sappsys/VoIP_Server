@@ -19,7 +19,7 @@ the PCM bridge so that mixed-codec endpoints interoperate with low latency.
 
 Reference deployment: extensions **110** and **111**, server on
 the LAN. Extensions are numbered **100–499**, hunt groups **500–599**,
-conference rooms **600–699**, paging `*80`–`*99`.
+conference rooms **600–699**, menus **700–799**, paging `*80`–`*99`.
 
 ---
 
@@ -183,6 +183,40 @@ regress. These are guarded by requirement tests.
 
 ---
 
+## 6. Voicemail, forwarding, menus, security, recording
+
+### REQ-VM — Voicemail
+An extension with voicemail MUST take a message when a call to it is not answered, busy or
+cannot be delivered. The owner MUST be able to listen, delete and record a greeting on the
+phone and in the web UI, and the phone MUST be told about new messages (RFC 3842). From any
+other phone, the mailbox of an extension MUST NOT open without its PIN.
+
+A hunt group with voicemail MUST take the calls that nobody answers, after its "If nobody
+answers" number was tried, whatever voicemail its members have. All members' phones MUST be
+told about new messages. Any phone of the PBX MAY open it, unless it has a PIN; then only
+members and those who know the PIN. Callers from outside MUST need a PIN.
+
+### REQ-FWD — Call forwarding
+Calls MUST be forwarded always, when busy, on no answer or when offline, as set with star codes
+or in the web UI, to internal or outside numbers. Forwarding in circles MUST end.
+
+### REQ-SEC — Abuse
+Addresses that keep failing to log in MUST be blocked for a time, without affecting registered
+phones or trunks. An extension MUST NOT reach outside numbers it may not call, by dialling,
+forwarding or transfer; emergency numbers MUST work, with or without the trunk's
+prefix, over the preferred trunk or, when it is down, another one that is not. Blocked callers
+MUST NOT ring a phone.
+
+### REQ-PBX-6 — Inbound call handling
+Menus on 700–799 connect callers by key press. Trunk calls follow the opening hours, and go to
+an alternative if nobody answers. A trunk that goes down MUST raise an alert.
+
+### REQ-REC — Call recording
+Calls are recorded per extension or with a star code. While the announcement is switched on, a
+call MUST NOT be recorded unless both parties have heard it.
+
+---
+
 ## Traceability
 
 | Requirement | Unit tests | Integration tests |
@@ -209,6 +243,11 @@ regress. These are guarded by requirement tests.
 | REQ-PBX-3 | `pbx/features_test.go` | `features_integration_test.go` (`TestREQ_PBX_DNDBlocksInboundDial`), `handoff_integration_test.go` (`TestREQ_PBX_ParkAndRetrieveByThirdParty`, `TestREQ_PBX_ParkedPartyHangupFreesSlot`), `incall_park_integration_test.go` (`TestREQ_PBX_ParkKeyedDuringCall`), `services_integration_test.go` (`TestREQ_PBX_CallReturnAfterMissedCall`), `more_services_integration_test.go` (`TestREQ_PBX_ParkSlotOccupied`) |
 | REQ-PBX-4 | package tests | `services_integration_test.go` (paging, trunks), `more_services_integration_test.go` (hunt no-answer, presence), `handoff_integration_test.go` (`TestREQ_PBX_HuntGroupCallHasLastingAudio`), `video_integration_test.go`, `message_integration_test.go` |
 | REQ-PBX-5 | requirement suites above | integration suites above |
+| REQ-VM | `store/features_test.go`, `web/services_test.go` | `phone_services_integration_test.go`, `web_services_integration_test.go` (`TestREQ_VM_*`) |
+| REQ-FWD | `web/services_test.go` | `phone_services_integration_test.go` (`TestREQ_FWD_*`) |
+| REQ-SEC | `guard/*_test.go`, `dialrules/*_test.go` | `phone_services_integration_test.go`, `web_services_integration_test.go` (`TestREQ_SEC_*`) |
+| REQ-PBX-6 | `hours/*_test.go`, `web/services_test.go` | `phone_services_integration_test.go` (`TestREQ_PBX_OpeningHoursAndNoAnswer`, `TestREQ_PBX_Menu`, `TestREQ_PBX_TrunkDownAlert`) |
+| REQ-REC | `recording/*_test.go`, `call/*_test.go` | `phone_services_integration_test.go` (`TestREQ_REC_*`) |
 
 REQ-XFER-1 is optional (MAY). The server links the consultation call to the held call, but has no
 command of its own to join the three parties: use the phone's local conference, or a room 600–699.

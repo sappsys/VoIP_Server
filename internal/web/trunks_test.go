@@ -42,7 +42,7 @@ func TestTrunkAddEditDeleteInWebUI(t *testing.T) {
 	cookie := loginAs(t, s, "admin")
 	dir := filepath.Join(filepath.Dir(s.cfgPath), "trunks")
 
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "9")); rr.Code != http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "90")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
 	}
 	file := filepath.Join(dir, "trunk-1.toml")
@@ -66,7 +66,7 @@ func TestTrunkAddEditDeleteInWebUI(t *testing.T) {
 	}
 
 	// Edit with a blank password keeps it.
-	form := trunkFormValues("Provider B", "9")
+	form := trunkFormValues("Provider B", "90")
 	form.Set("id", "1")
 	form.Set("password", "")
 	if rr := post(t, s, cookie, "/trunks/save", form); rr.Code != http.StatusSeeOther {
@@ -77,10 +77,10 @@ func TestTrunkAddEditDeleteInWebUI(t *testing.T) {
 	}
 
 	// A second trunk gets the next ID; a clashing prefix is refused.
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Other", "9")); rr.Code == http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Other", "90")); rr.Code == http.StatusSeeOther {
 		t.Error("duplicate prefix accepted")
 	}
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Other", "8")); rr.Code != http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Other", "91")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("second trunk: %d %s", rr.Code, rr.Body)
 	}
 	if _, ok := s.config().TrunkByIDAny(2); !ok {
@@ -109,6 +109,8 @@ func TestTrunkFormRejectsWhatCannotWork(t *testing.T) {
 	cookie := loginAs(t, s, "admin")
 	for name, mod := range map[string]func(url.Values){
 		"no name":                 func(f url.Values) { f.Set("name", "") },
+		"one-digit prefix":        func(f url.Values) { f.Set("prefix", "9") },
+		"prefix out of range":     func(f url.Values) { f.Set("prefix", "89") },
 		"letters in prefix":       func(f url.Values) { f.Set("prefix", "9a") },
 		"server with path":        func(f url.Values) { f.Set("server", "sip.example.net/x") },
 		"bad transport":           func(f url.Values) { f.Set("transport", "sctp") },
@@ -116,7 +118,7 @@ func TestTrunkFormRejectsWhatCannotWork(t *testing.T) {
 		"bad ping interval":       func(f url.Values) { f.Set("keepalive_seconds", "-5") },
 		"bad inbound network":     func(f url.Values) { f.Set("inbound_hosts", "10.0.0.0/99") },
 	} {
-		f := trunkFormValues("Provider", "9")
+		f := trunkFormValues("Provider", "90")
 		mod(f)
 		if rr := post(t, s, cookie, "/trunks/save", f); rr.Code == http.StatusSeeOther {
 			t.Errorf("%s: accepted", name)
@@ -149,7 +151,7 @@ func TestConfigTomlTrunkIsReadOnlyInWebUI(t *testing.T) {
 		t.Error("a config.toml trunk was deleted from the web UI")
 	}
 	// A web trunk added next to it gets a free ID.
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Web", "9")); rr.Code != http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Web", "90")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
 	}
 	if tr, ok := s.config().TrunkByIDAny(2); !ok || tr.Name != "Web" {
@@ -217,7 +219,7 @@ func TestTrunkAndExtensionStatusTables(t *testing.T) {
 func TestDashboardAndStatusShowTrunkTotals(t *testing.T) {
 	s, _, _ := testWebServer(t)
 	cookie := loginAs(t, s, "admin")
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "9")); rr.Code != http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "90")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
 	}
 	for _, path := range []string{"/", "/dashboard/fragment"} {
@@ -251,7 +253,7 @@ func TestTrunkFormOffersRegistration(t *testing.T) {
 	}
 
 	// Register without the keepalive, then the keepalive without registering.
-	v := trunkFormValues("Provider", "9")
+	v := trunkFormValues("Provider", "90")
 	v.Set("keepalive", "off")
 	if rr := post(t, s, cookie, "/trunks/save", v); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
@@ -259,7 +261,7 @@ func TestTrunkFormOffersRegistration(t *testing.T) {
 	if tr, _ := s.config().TrunkByIDAny(1); !tr.Registers() || tr.Pings() {
 		t.Errorf("register only: Registers=%v Pings=%v", tr.Registers(), tr.Pings())
 	}
-	v = trunkFormValues("Other", "8")
+	v = trunkFormValues("Other", "91")
 	v.Del("register")
 	if rr := post(t, s, cookie, "/trunks/save", v); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
@@ -272,7 +274,7 @@ func TestTrunkFormOffersRegistration(t *testing.T) {
 func TestRowButtonsSideBySide(t *testing.T) {
 	s, _, _ := testWebServer(t)
 	cookie := loginAs(t, s, "admin")
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "9")); rr.Code != http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "90")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
 	}
 	page := get(t, s, cookie, "/trunks")
@@ -288,7 +290,7 @@ func TestRowButtonsSideBySide(t *testing.T) {
 func TestAllExtensionsRouteDropsTarget(t *testing.T) {
 	s, st, _ := testWebServer(t)
 	cookie := loginAs(t, s, "admin")
-	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "9")); rr.Code != http.StatusSeeOther {
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "90")); rr.Code != http.StatusSeeOther {
 		t.Fatalf("add: %d %s", rr.Code, rr.Body)
 	}
 	for _, tc := range []struct{ kind, want string }{{"extension", "110"}, {"all", ""}} {
@@ -300,8 +302,71 @@ func TestAllExtensionsRouteDropsTarget(t *testing.T) {
 		if err != nil || rt == nil || rt.RouteType != tc.kind || rt.RouteTarget != tc.want {
 			t.Errorf("%s: saved %+v (%v), want target %q", tc.kind, rt, err, tc.want)
 		}
-		if page := get(t, s, cookie, "/trunks"); !strings.Contains(page, `class="route-target" name="route_target" value="`+tc.want+`"`) {
-			t.Errorf("%s: target box does not hold %q", tc.kind, tc.want)
+		want := `<option value="other" selected>Another number…</option></select><input class="dest-other" name="route_target_other"`
+		if tc.want == "" {
+			want = `<select name="route_target" autocomplete="off"><option value="" selected>All extensions</option>`
 		}
+		if page := get(t, s, cookie, "/trunks"); !strings.Contains(page, want) {
+			t.Errorf("%s: the page does not show %q as chosen", tc.kind, tc.want)
+		}
+	}
+}
+
+func TestTrunkPrefixDropdownOffersOnlyUnused(t *testing.T) {
+	s, _, _ := testWebServer(t)
+	cookie := loginAs(t, s, "admin")
+	for _, p := range []string{"90", "93"} {
+		if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("T"+p, p)); rr.Code != http.StatusSeeOther {
+			t.Fatalf("add %s: %d %s", p, rr.Code, rr.Body)
+		}
+	}
+	offered := func(path string) string {
+		_, rest, ok := strings.Cut(get(t, s, cookie, path), `<select name="prefix" required>`)
+		if !ok {
+			t.Fatalf("%s: no prefix dropdown", path)
+		}
+		list, _, _ := strings.Cut(rest, "</select>")
+		return list
+	}
+	add := offered("/trunks")
+	if strings.Contains(add, `"90"`) || strings.Contains(add, `"93"`) || strings.Count(add, "<option") != 8 {
+		t.Errorf("new trunk is offered %s", add)
+	}
+	edit := offered("/trunks?edit=2") // its own prefix stays, the other trunk's is not offered
+	if strings.Contains(edit, `"90"`) || !strings.Contains(edit, `value="93" selected`) || strings.Count(edit, "<option") != 9 {
+		t.Errorf("trunk 93 is offered %s", edit)
+	}
+	old := prefixSelect(s.config(), config.TrunkConfig{ID: 1, Prefix: "9"}, true)
+	if !strings.Contains(old, `<option value="">Choose (9 does not work)`) || strings.Contains(old, "selected") {
+		t.Errorf("trunk with an old prefix is offered %s", old)
+	}
+}
+
+func TestEmergencyTrunkPreference(t *testing.T) {
+	s, st, _ := testWebServer(t)
+	cookie := loginAs(t, s, "admin")
+	s.config().Security.EmergencyNumbers = []string{"999", "112"}
+	for _, p := range []string{"90", "91"} {
+		if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("T"+p, p)); rr.Code != http.StatusSeeOther {
+			t.Fatalf("add %s: %d", p, rr.Code)
+		}
+	}
+	if rr := post(t, s, cookie, "/trunks/emergency", url.Values{"trunk": {"7"}}); rr.Code == http.StatusSeeOther {
+		t.Error("a trunk that does not exist was accepted")
+	}
+	if rr := post(t, s, cookie, "/trunks/emergency", url.Values{"trunk": {"2"}}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("save: %d %s", rr.Code, rr.Body)
+	}
+	if o, _ := st.Options(); o.EmergencyTrunk != 2 {
+		t.Fatalf("stored trunk = %d", o.EmergencyTrunk)
+	}
+	if page := get(t, s, cookie, "/trunks"); !strings.Contains(page, `<option value="2" selected>T91 (91)</option>`) {
+		t.Error("the page does not show the chosen trunk")
+	}
+	if rr := post(t, s, cookie, "/trunks/delete", url.Values{"id": {"2"}}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d", rr.Code)
+	}
+	if o, _ := st.Options(); o.EmergencyTrunk != 0 {
+		t.Error("the preference for a deleted trunk was kept")
 	}
 }

@@ -3,6 +3,7 @@ package call
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/diago"
@@ -49,7 +50,8 @@ type ActiveCall struct {
 	bridgeCodecB         diagomedia.Codec
 	bridgeCodecsSaved    bool
 	Parked               bool
-	digits               callDigits // DTMF keyed during the call, per side
+	digits               callDigits              // DTMF keyed during the call, per side
+	tap                  atomic.Pointer[callTap] // set while the call is recorded
 
 	holdMu        sync.Mutex
 	holdCancel    context.CancelFunc

@@ -65,7 +65,7 @@ func CanBridge(a, b diagomedia.Codec) bool {
 // StartTranscodingBridge relays audio between two legs through PCM transcoding.
 // This is the only supported two-party media path.
 func StartTranscodingBridge(log *slog.Logger, legA, legB SessionLeg) (stop func() error, stats *RelayStats, err error) {
-	return startPCMBridge(log, legA, legB, nil)
+	return startPCMBridge(log, legA, legB, Hooks{})
 }
 
 // DigitFunc receives each DTMF digit (RFC 4733) a leg sends while bridged, once
@@ -73,20 +73,30 @@ func StartTranscodingBridge(log *slog.Logger, legA, legB SessionLeg) (stop func(
 // goroutine and must not block or stop the bridge itself.
 type DigitFunc func(fromA bool, digit rune)
 
-// StartTranscodingBridgeDigits is StartTranscodingBridge that also reports the
-// DTMF digits each leg sends. The digits are still passed on to the other leg.
-func StartTranscodingBridgeDigits(log *slog.Logger, legA, legB SessionLeg, onDigit DigitFunc) (stop func() error, stats *RelayStats, err error) {
-	return startPCMBridge(log, legA, legB, onDigit)
+// AudioFunc receives every audio packet a leg sends while bridged. It runs on the
+// relay's goroutine, one for each direction, and must not keep payload.
+type AudioFunc func(fromA bool, codec diagomedia.Codec, payload []byte)
+
+// Hooks observe a bridge. Both are optional.
+type Hooks struct {
+	OnDigit DigitFunc
+	OnAudio AudioFunc
+}
+
+// StartTranscodingBridgeHooks is StartTranscodingBridge that also reports the DTMF
+// digits and the audio each leg sends. Both are still passed on to the other leg.
+func StartTranscodingBridgeHooks(log *slog.Logger, legA, legB SessionLeg, hooks Hooks) (stop func() error, stats *RelayStats, err error) {
+	return startPCMBridge(log, legA, legB, hooks)
 }
 
 // StartPCMBridge relays audio between legs with minimal buffering. Transcoding is
 // used only when negotiated codecs differ. Relay writers use WriteSamples so RTP
 // is forwarded immediately (not playback-paced).
 func StartPCMBridge(log *slog.Logger, legA, legB SessionLeg) (stop func() error, stats *RelayStats, err error) {
-	return startPCMBridge(log, legA, legB, nil)
+	return startPCMBridge(log, legA, legB, Hooks{})
 }
 
-func startPCMBridge(log *slog.Logger, legA, legB SessionLeg, onDigit DigitFunc) (func() error, *RelayStats, error) {
+func startPCMBridge(log *slog.Logger, legA, legB SessionLeg, hooks Hooks) (func() error, *RelayStats, error) {
 	codecA, ok := NegotiatedCodec(LegMediaSession(legA))
 	if !ok {
 		return nil, nil, fmt.Errorf("leg A codec unknown")
@@ -116,7 +126,7 @@ func startPCMBridge(log *slog.Logger, legA, legB SessionLeg, onDigit DigitFunc) 
 
 	startRelay := func(from, to SessionLeg, aToB bool) {
 		defer wg.Done()
-		errCh <- (&relay{log: log, stats: stats, aToB: aToB, from: from, to: to, onDigit: onDigit}).run(ctx)
+		errCh <- (&relay{log: log, stats: stats, aToB: aToB, from: from, to: to, onDigit: hooks.OnDigit, onAudio: hooks.OnAudio}).run(ctx)
 	}
 
 	go startRelay(legA, legB, true)

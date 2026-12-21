@@ -16,6 +16,7 @@ type Subscription struct {
 	LocalToTag    string // To tag on 200 OK
 	Watcher       string
 	Watched       string
+	LocalUser     string // user in the To header of SUBSCRIBE
 	Event         string
 	Expires       time.Time
 	NotifyContact sip.Uri

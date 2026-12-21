@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,8 @@ func (h *handle) Begin() (*sql.Tx, error)                        { return h.Load
 func (h *handle) Close() error                                   { return h.Load().Close() }
 
 type Store struct {
-	db *handle
+	db        *handle
+	optionsMu sync.Mutex // one change of Options at a time
 }
 
 type WebUser struct {
@@ -36,6 +38,7 @@ type WebUser struct {
 	Username     string
 	PasswordHash string
 	Role         string
+	Extension    string // whose voicemail a user without admin rights may open
 }
 
 type HuntGroup struct {
@@ -45,6 +48,9 @@ type HuntGroup struct {
 	Strategy           string
 	RingTimeoutSeconds int
 	Enabled            bool
+	NoAnswer           string // number that gets calls nobody answers, or empty
+	Voicemail          bool   // the group has a mailbox, shared by its members
+	VoicemailPIN       string // asked from phones that are not members; empty = not asked
 }
 
 type Conference struct {
@@ -63,13 +69,23 @@ type PagingGroup struct {
 	Mode             string
 	MulticastAddress string
 	Channel          int
+	Codec            string // of multicast pages: PageCodecPCMU or PageCodecG722
+	Phones           string // whose paging format to use on channels other than 0, see package paging
 	Enabled          bool
 }
 
+// Phones play a multicast page only in the codec they are set to.
+const (
+	PageCodecPCMU = "pcmu"
+	PageCodecG722 = "g722"
+)
+
 type TrunkRoute struct {
 	TrunkID     int
-	RouteType   string
+	RouteType   string // all, extension, group, or number (anything that can be dialled)
 	RouteTarget string
+	NoAnswer    string // number that gets calls nobody answers, or empty
+	Closed      string // number that gets calls outside opening hours, or empty
 }
 
 func Open(path string) (*Store, error) {
@@ -97,7 +113,8 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS web_prefs (
   user_id INTEGER PRIMARY KEY,
   theme TEXT NOT NULL DEFAULT '',
-  mode TEXT NOT NULL DEFAULT ''
+  mode TEXT NOT NULL DEFAULT '',
+  refresh_seconds INTEGER NOT NULL DEFAULT 5
 );
 CREATE TABLE IF NOT EXISTS web_users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,6 +206,62 @@ CREATE TABLE IF NOT EXISTS registrations (
   expires_at INTEGER NOT NULL,
   granted_seconds INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voicemail_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mailbox TEXT NOT NULL,
+  caller TEXT NOT NULL,
+  caller_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  seconds INTEGER NOT NULL,
+  file TEXT NOT NULL,
+  heard INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_voicemail_mailbox ON voicemail_messages(mailbox, id);
+CREATE TABLE IF NOT EXISTS recordings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  caller TEXT NOT NULL,
+  callee TEXT NOT NULL,
+  trunk_name TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  seconds INTEGER NOT NULL,
+  file TEXT NOT NULL,
+  call_log_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS attendants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  number TEXT NOT NULL UNIQUE,
+  direct_dial INTEGER NOT NULL DEFAULT 0,
+  timeout_seconds INTEGER NOT NULL DEFAULT 5,
+  timeout_target TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS attendant_keys (
+  attendant_id INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  target TEXT NOT NULL,
+  PRIMARY KEY(attendant_id, key)
+);
+CREATE TABLE IF NOT EXISTS opening_hours (
+  weekday INTEGER PRIMARY KEY,
+  spans TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holidays (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_day TEXT NOT NULL,
+  to_day TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS blocked_callers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  number TEXT NOT NULL UNIQUE,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -208,6 +281,17 @@ func (s *Store) migrateLegacy() error {
 		`ALTER TABLE paging_groups ADD COLUMN channel INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE paging_groups ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`,
 		`ALTER TABLE web_users ADD COLUMN config_hash TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE paging_groups ADD COLUMN codec TEXT NOT NULL DEFAULT 'pcmu'`,
+		`ALTER TABLE paging_groups ADD COLUMN phones TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE web_prefs ADD COLUMN refresh_seconds INTEGER NOT NULL DEFAULT 5`,
+		`ALTER TABLE call_log ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE call_log ADD COLUMN seconds INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE trunk_routes ADD COLUMN no_answer TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE trunk_routes ADD COLUMN closed TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE hunt_groups ADD COLUMN no_answer TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE hunt_groups ADD COLUMN voicemail INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE hunt_groups ADD COLUMN voicemail_pin TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE web_users ADD COLUMN extension TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, q := range alters {
 		_, _ = s.db.Exec(q)
@@ -261,7 +345,7 @@ func (s *Store) SyncConfigUser(username, password, role string) error {
 
 // Web users
 func (s *Store) ListWebUsers() ([]WebUser, error) {
-	rows, err := s.db.Query(`SELECT id, username, password_hash, role FROM web_users ORDER BY username`)
+	rows, err := s.db.Query(`SELECT id, username, password_hash, role, extension FROM web_users ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +353,7 @@ func (s *Store) ListWebUsers() ([]WebUser, error) {
 	var list []WebUser
 	for rows.Next() {
 		var u WebUser
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Extension); err != nil {
 			return nil, err
 		}
 		list = append(list, u)
@@ -279,8 +363,8 @@ func (s *Store) ListWebUsers() ([]WebUser, error) {
 
 func (s *Store) GetWebUserByUsername(username string) (*WebUser, error) {
 	var u WebUser
-	err := s.db.QueryRow(`SELECT id, username, password_hash, role FROM web_users WHERE username=?`, username).
-		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role)
+	err := s.db.QueryRow(`SELECT id, username, password_hash, role, extension FROM web_users WHERE username=?`, username).
+		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Extension)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -292,8 +376,8 @@ func (s *Store) GetWebUserByUsername(username string) (*WebUser, error) {
 
 func (s *Store) GetWebUser(id int64) (*WebUser, error) {
 	var u WebUser
-	err := s.db.QueryRow(`SELECT id, username, password_hash, role FROM web_users WHERE id=?`, id).
-		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role)
+	err := s.db.QueryRow(`SELECT id, username, password_hash, role, extension FROM web_users WHERE id=?`, id).
+		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Extension)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -320,6 +404,12 @@ func (s *Store) UpsertWebUser(username, passwordHash, role string) error {
 	return err
 }
 
+// SetWebUserExtension sets whose voicemail the user may open.
+func (s *Store) SetWebUserExtension(username, extension string) error {
+	_, err := s.db.Exec(`UPDATE web_users SET extension=? WHERE username=?`, extension, username)
+	return err
+}
+
 func (s *Store) DeleteWebUser(id int64) error {
 	if _, err := s.db.Exec(`DELETE FROM web_prefs WHERE user_id=?`, id); err != nil {
 		return err
@@ -343,9 +433,28 @@ func (s *Store) SetWebLook(userID int64, theme, mode string) error {
 	return err
 }
 
+// DefaultWebRefresh is also the column default of web_prefs.refresh_seconds.
+const DefaultWebRefresh = 5
+
+// WebRefresh returns how often a user's live pages refresh, in seconds; 0 is never.
+func (s *Store) WebRefresh(userID int64) (int, error) {
+	n := DefaultWebRefresh
+	err := s.db.QueryRow(`SELECT refresh_seconds FROM web_prefs WHERE user_id=?`, userID).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return n, err
+}
+
+func (s *Store) SetWebRefresh(userID int64, seconds int) error {
+	_, err := s.db.Exec(`INSERT INTO web_prefs(user_id, refresh_seconds) VALUES(?,?)
+		ON CONFLICT(user_id) DO UPDATE SET refresh_seconds=excluded.refresh_seconds`, userID, seconds)
+	return err
+}
+
 // Hunt
 func (s *Store) ListHuntGroups() ([]HuntGroup, error) {
-	rows, err := s.db.Query(`SELECT id, name, number, strategy, ring_timeout_seconds, enabled FROM hunt_groups ORDER BY number`)
+	rows, err := s.db.Query(`SELECT id, name, number, strategy, ring_timeout_seconds, enabled, no_answer, voicemail, voicemail_pin FROM hunt_groups ORDER BY number`)
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +463,7 @@ func (s *Store) ListHuntGroups() ([]HuntGroup, error) {
 	for rows.Next() {
 		var g HuntGroup
 		var en int
-		if err := rows.Scan(&g.ID, &g.Name, &g.Number, &g.Strategy, &g.RingTimeoutSeconds, &en); err != nil {
+		if err := rows.Scan(&g.ID, &g.Name, &g.Number, &g.Strategy, &g.RingTimeoutSeconds, &en, &g.NoAnswer, &g.Voicemail, &g.VoicemailPIN); err != nil {
 			return nil, err
 		}
 		g.Enabled = en != 0
@@ -366,8 +475,8 @@ func (s *Store) ListHuntGroups() ([]HuntGroup, error) {
 func (s *Store) GetHuntGroup(id int64) (*HuntGroup, error) {
 	var g HuntGroup
 	var en int
-	err := s.db.QueryRow(`SELECT id, name, number, strategy, ring_timeout_seconds, enabled FROM hunt_groups WHERE id=?`, id).
-		Scan(&g.ID, &g.Name, &g.Number, &g.Strategy, &g.RingTimeoutSeconds, &en)
+	err := s.db.QueryRow(`SELECT id, name, number, strategy, ring_timeout_seconds, enabled, no_answer, voicemail, voicemail_pin FROM hunt_groups WHERE id=?`, id).
+		Scan(&g.ID, &g.Name, &g.Number, &g.Strategy, &g.RingTimeoutSeconds, &en, &g.NoAnswer, &g.Voicemail, &g.VoicemailPIN)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -381,8 +490,8 @@ func (s *Store) GetHuntGroup(id int64) (*HuntGroup, error) {
 func (s *Store) GetHuntGroupByNumber(number string) (*HuntGroup, error) {
 	var g HuntGroup
 	var en int
-	err := s.db.QueryRow(`SELECT id, name, number, strategy, ring_timeout_seconds, enabled FROM hunt_groups WHERE number=?`, number).
-		Scan(&g.ID, &g.Name, &g.Number, &g.Strategy, &g.RingTimeoutSeconds, &en)
+	err := s.db.QueryRow(`SELECT id, name, number, strategy, ring_timeout_seconds, enabled, no_answer, voicemail, voicemail_pin FROM hunt_groups WHERE number=?`, number).
+		Scan(&g.ID, &g.Name, &g.Number, &g.Strategy, &g.RingTimeoutSeconds, &en, &g.NoAnswer, &g.Voicemail, &g.VoicemailPIN)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -428,6 +537,38 @@ func (s *Store) UpdateHuntGroup(id int64, name, number, strategy string, ringTim
 	return err
 }
 
+// SetHuntNoAnswer sets the number that gets the group's unanswered calls.
+func (s *Store) SetHuntNoAnswer(id int64, number string) error {
+	_, err := s.db.Exec(`UPDATE hunt_groups SET no_answer=? WHERE id=?`, number, id)
+	return err
+}
+
+// SetHuntVoicemail switches the mailbox of a group on or off and sets its PIN.
+func (s *Store) SetHuntVoicemail(id int64, on bool, pin string) error {
+	_, err := s.db.Exec(`UPDATE hunt_groups SET voicemail=?, voicemail_pin=? WHERE id=?`, on, pin, id)
+	return err
+}
+
+// GroupMailboxesOf returns the numbers of the groups with voicemail that an extension
+// is a member of.
+func (s *Store) GroupMailboxesOf(ext string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT g.number FROM hunt_groups g JOIN hunt_group_members m ON m.group_id=g.id
+		WHERE g.voicemail<>0 AND m.extension=? ORDER BY g.number`, ext)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var numbers []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		numbers = append(numbers, n)
+	}
+	return numbers, rows.Err()
+}
+
 func (s *Store) DeleteHuntGroup(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM hunt_group_members WHERE group_id=?`, id)
 	if err != nil {
@@ -456,7 +597,8 @@ func (s *Store) SetHuntMembers(groupID int64, members []string) error {
 
 func (s *Store) HuntGroupReferenced(number string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM trunk_routes WHERE route_type='group' AND route_target=?`, number).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM trunk_routes WHERE route_target=?1 AND route_type IN ('group','number')
+		OR no_answer=?1 OR closed=?1`, number).Scan(&n)
 	return n > 0, err
 }
 
@@ -551,7 +693,7 @@ func (s *Store) DeleteConference(id int64) error {
 
 // Paging
 func (s *Store) ListPagingGroups() ([]PagingGroup, error) {
-	rows, err := s.db.Query(`SELECT id, name, code, mode, multicast_address, channel, enabled FROM paging_groups ORDER BY code`)
+	rows, err := s.db.Query(`SELECT id, name, code, mode, multicast_address, channel, codec, phones, enabled FROM paging_groups ORDER BY code`)
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +702,7 @@ func (s *Store) ListPagingGroups() ([]PagingGroup, error) {
 	for rows.Next() {
 		var p PagingGroup
 		var en int
-		if err := rows.Scan(&p.ID, &p.Name, &p.Code, &p.Mode, &p.MulticastAddress, &p.Channel, &en); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Code, &p.Mode, &p.MulticastAddress, &p.Channel, &p.Codec, &p.Phones, &en); err != nil {
 			return nil, err
 		}
 		p.Enabled = en != 0
@@ -572,8 +714,8 @@ func (s *Store) ListPagingGroups() ([]PagingGroup, error) {
 func (s *Store) GetPagingGroup(id int64) (*PagingGroup, error) {
 	var p PagingGroup
 	var en int
-	err := s.db.QueryRow(`SELECT id, name, code, mode, multicast_address, channel, enabled FROM paging_groups WHERE id=?`, id).
-		Scan(&p.ID, &p.Name, &p.Code, &p.Mode, &p.MulticastAddress, &p.Channel, &en)
+	err := s.db.QueryRow(`SELECT id, name, code, mode, multicast_address, channel, codec, phones, enabled FROM paging_groups WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.Code, &p.Mode, &p.MulticastAddress, &p.Channel, &p.Codec, &p.Phones, &en)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -588,8 +730,8 @@ func (s *Store) GetPagingByCode(code string) (*PagingGroup, error) {
 	code = trimStar(code)
 	var p PagingGroup
 	var en int
-	err := s.db.QueryRow(`SELECT id, name, code, mode, multicast_address, channel, enabled FROM paging_groups WHERE code=?`, code).
-		Scan(&p.ID, &p.Name, &p.Code, &p.Mode, &p.MulticastAddress, &p.Channel, &en)
+	err := s.db.QueryRow(`SELECT id, name, code, mode, multicast_address, channel, codec, phones, enabled FROM paging_groups WHERE code=?`, code).
+		Scan(&p.ID, &p.Name, &p.Code, &p.Mode, &p.MulticastAddress, &p.Channel, &p.Codec, &p.Phones, &en)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -624,23 +766,30 @@ func (s *Store) PagingMembers(groupID int64) ([]string, error) {
 	return exts, rows.Err()
 }
 
-func (s *Store) CreatePagingGroup(name, code, mode, multicastAddr string, channel int) error {
-	code = trimStar(code)
-	if mode == "" {
-		mode = "unicast"
+func (p PagingGroup) withDefaults() PagingGroup {
+	p.Code = trimStar(p.Code)
+	if p.Mode == "" {
+		p.Mode = "unicast"
 	}
-	_, err := s.db.Exec(`INSERT INTO paging_groups(name, code, mode, multicast_address, channel) VALUES(?,?,?,?,?)`,
-		name, code, mode, multicastAddr, channel)
+	if p.Codec == "" {
+		p.Codec = PageCodecPCMU
+	}
+	return p
+}
+
+// CreatePagingGroup adds an enabled group.
+func (s *Store) CreatePagingGroup(p PagingGroup) error {
+	p = p.withDefaults()
+	_, err := s.db.Exec(`INSERT INTO paging_groups(name, code, mode, multicast_address, channel, codec, phones) VALUES(?,?,?,?,?,?,?)`,
+		p.Name, p.Code, p.Mode, p.MulticastAddress, p.Channel, p.Codec, p.Phones)
 	return err
 }
 
-func (s *Store) UpdatePagingGroup(id int64, name, code, mode, multicastAddr string, channel int) error {
-	code = trimStar(code)
-	if mode == "" {
-		mode = "unicast"
-	}
-	_, err := s.db.Exec(`UPDATE paging_groups SET name=?, code=?, mode=?, multicast_address=?, channel=? WHERE id=?`,
-		name, code, mode, multicastAddr, channel, id)
+// UpdatePagingGroup changes the group with p.ID; whether it is enabled stays.
+func (s *Store) UpdatePagingGroup(p PagingGroup) error {
+	p = p.withDefaults()
+	_, err := s.db.Exec(`UPDATE paging_groups SET name=?, code=?, mode=?, multicast_address=?, channel=?, codec=?, phones=? WHERE id=?`,
+		p.Name, p.Code, p.Mode, p.MulticastAddress, p.Channel, p.Codec, p.Phones, p.ID)
 	return err
 }
 
@@ -673,8 +822,8 @@ func (s *Store) SetPagingMembers(groupID int64, members []string) error {
 // Trunk routes (inbound only; connection details in config.toml)
 func (s *Store) GetTrunkRoute(trunkID int) (*TrunkRoute, error) {
 	var t TrunkRoute
-	err := s.db.QueryRow(`SELECT trunk_id, route_type, route_target FROM trunk_routes WHERE trunk_id=?`, trunkID).
-		Scan(&t.TrunkID, &t.RouteType, &t.RouteTarget)
+	err := s.db.QueryRow(`SELECT trunk_id, route_type, route_target, no_answer, closed FROM trunk_routes WHERE trunk_id=?`, trunkID).
+		Scan(&t.TrunkID, &t.RouteType, &t.RouteTarget, &t.NoAnswer, &t.Closed)
 	if err == sql.ErrNoRows {
 		return &TrunkRoute{TrunkID: trunkID, RouteType: "all"}, nil
 	}
@@ -685,7 +834,7 @@ func (s *Store) GetTrunkRoute(trunkID int) (*TrunkRoute, error) {
 }
 
 func (s *Store) ListTrunkRoutes() ([]TrunkRoute, error) {
-	rows, err := s.db.Query(`SELECT trunk_id, route_type, route_target FROM trunk_routes ORDER BY trunk_id`)
+	rows, err := s.db.Query(`SELECT trunk_id, route_type, route_target, no_answer, closed FROM trunk_routes ORDER BY trunk_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +842,7 @@ func (s *Store) ListTrunkRoutes() ([]TrunkRoute, error) {
 	var list []TrunkRoute
 	for rows.Next() {
 		var t TrunkRoute
-		if err := rows.Scan(&t.TrunkID, &t.RouteType, &t.RouteTarget); err != nil {
+		if err := rows.Scan(&t.TrunkID, &t.RouteType, &t.RouteTarget, &t.NoAnswer, &t.Closed); err != nil {
 			return nil, err
 		}
 		list = append(list, t)
@@ -705,9 +854,10 @@ func (s *Store) SaveTrunkRoute(t TrunkRoute) error {
 	if t.RouteType == "" {
 		t.RouteType = "all"
 	}
-	_, err := s.db.Exec(`INSERT INTO trunk_routes(trunk_id, route_type, route_target) VALUES(?,?,?)
-		ON CONFLICT(trunk_id) DO UPDATE SET route_type=excluded.route_type, route_target=excluded.route_target`,
-		t.TrunkID, t.RouteType, t.RouteTarget)
+	_, err := s.db.Exec(`INSERT INTO trunk_routes(trunk_id, route_type, route_target, no_answer, closed) VALUES(?,?,?,?,?)
+		ON CONFLICT(trunk_id) DO UPDATE SET route_type=excluded.route_type, route_target=excluded.route_target,
+		no_answer=excluded.no_answer, closed=excluded.closed`,
+		t.TrunkID, t.RouteType, t.RouteTarget, t.NoAnswer, t.Closed)
 	return err
 }
 

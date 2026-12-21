@@ -15,6 +15,9 @@ type ExtensionStatus struct {
 	DisplayName string
 	Registered  bool
 	DND         bool
+	Forward     string // number that gets every call, or empty
+	Mailbox     bool
+	NewMessages int
 	ActiveCalls int
 	InCallWith  string
 }
@@ -71,7 +74,9 @@ func (s *Server) Status() StatusReport {
 			DND:         e.DND,
 			ActiveCalls: s.calls.ExtensionActive(id),
 			InCallWith:  inCall[id],
+			Forward:     e.ForwardAlways,
 		}
+		st.NewMessages, _, st.Mailbox = s.ownMailboxCount(id)
 		exts = append(exts, st)
 	}
 	sort.Slice(exts, func(i, j int) bool { return exts[i].Extension < exts[j].Extension })
@@ -89,18 +94,20 @@ func (s *Server) Status() StatusReport {
 	}
 }
 
-func (s *Server) logCall(caller, callee, callerName, direction, trunkName, trunkPrefix string) {
+func (s *Server) logCall(caller, callee, callerName, direction, trunkName, trunkPrefix string) int64 {
 	if caller == "" && callee == "" {
-		return
+		return 0
 	}
-	if err := s.store.LogCall(store.CallLogEntry{
+	id, err := s.store.LogCall(store.CallLogEntry{
 		Caller:      caller,
 		Callee:      callee,
 		CallerName:  callerName,
 		Direction:   direction,
 		TrunkName:   trunkName,
 		TrunkPrefix: trunkPrefix,
-	}); err != nil && s.log != nil {
+	})
+	if err != nil && s.log != nil {
 		s.log.Warn("call log", "error", err)
 	}
+	return id
 }

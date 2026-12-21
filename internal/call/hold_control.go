@@ -1472,12 +1472,12 @@ func (b *BridgePair) startControllableBridge(ac *ActiveCall, in, out Leg) (func(
 	if in == nil || out == nil {
 		return nil, nil, fmt.Errorf("bridge: missing leg")
 	}
-	return b.startTranscodingBridge(in, out, b.digitHandler(ac))
+	return b.startTranscodingBridge(in, out, audiobridge.Hooks{OnDigit: b.digitHandler(ac), OnAudio: ac.tapAudio})
 }
 
 // startTranscodingBridge is the only media path for two-party calls (extension,
 // trunk, transfer, park, hunt, etc.).
-func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession, onDigit audiobridge.DigitFunc) (func() error, *audiobridge.RelayStats, error) {
+func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession, hooks audiobridge.Hooks) (func() error, *audiobridge.RelayStats, error) {
 	prepareLegsForBridge(a, c)
 
 	if err := validateBridgeLegRTP(a); err != nil {
@@ -1508,7 +1508,7 @@ func (b *BridgePair) startTranscodingBridge(a, c diago.DialogSession, onDigit au
 	if !ok1 || !ok2 {
 		return nil, nil, fmt.Errorf("pcm bridge: unsupported dialog type")
 	}
-	return audiobridge.StartTranscodingBridgeDigits(b.Log, legAS, legBS, onDigit)
+	return audiobridge.StartTranscodingBridgeHooks(b.Log, legAS, legBS, hooks)
 }
 
 func validateBridgeLegRTP(d diago.DialogSession) error {

@@ -18,6 +18,7 @@ import (
 type ExportOptions struct {
 	IncludeMOH       bool
 	IncludePhonebook bool
+	IncludeVoicemail bool // the messages; greetings are always included
 }
 
 type snapshotFunc func(dest string) error
@@ -109,6 +110,24 @@ func Export(layout Layout, opts ExportOptions, snapshotDB snapshotFunc) ([]byte,
 		_ = addDir(layout.PhonebookRel, layout.PhonebookDir, func(name string) bool {
 			return strings.HasSuffix(strings.ToLower(name), ".xml")
 		})
+	}
+
+	// Greetings are part of the configuration. Messages are only useful with them.
+	if err := addDir(voicemailRel, layout.Audio.VoicemailRoot(), func(name string) bool {
+		return name == greetingFile || opts.IncludeVoicemail && strings.HasSuffix(name, ".wav")
+	}); err != nil {
+		return nil, err
+	}
+	if err := addDir(menusRel, layout.Audio.MenuRoot(), func(name string) bool { return strings.HasSuffix(name, ".wav") }); err != nil {
+		return nil, err
+	}
+
+	total := 0
+	for _, data := range files {
+		total += len(data)
+	}
+	if total > MaxArchiveBytes {
+		return nil, ErrArchiveTooLarge // it could not be restored
 	}
 
 	manifest := newManifest(layout, opts)

@@ -51,9 +51,9 @@ type huntSpec struct {
 }
 
 type pagingSpec struct {
-	Code, Mode, Addr string
-	Port             int
-	Members          []string
+	Code, Mode, Addr, Codec, Phones string
+	Channel                         int
+	Members                         []string
 }
 
 type confSpec struct {
@@ -137,10 +137,13 @@ func startPBX(t *testing.T, opts pbxOptions) *testPBX {
 		Features: config.FeaturesConfig{
 			Redial: "*66", CallReturn: "*69", Transfer: "*77", Park: "*85",
 			ParkRetrieve: "*86", DNDActivate: "*78", DNDDeactivate: "*79",
+			Voicemail: "*70", VoicemailLeave: "*71", ForwardAlways: "*72", ForwardCancel: "*73",
+			ForwardBusy: "*74", ForwardNoAnswer: "*75", ForwardOffline: "*76", Record: "*68",
 		},
-		Tones:  config.TonesConfig{Region: region, BusySeconds: busy},
-		Media:  config.MediaConfig{Codecs: opts.Codecs},
-		Limits: config.LimitsConfig{MaxCalls: maxCalls, RingTimeoutSeconds: opts.RingSecs, DialTimeoutSeconds: opts.DialSecs},
+		Tones:    config.TonesConfig{Region: region, BusySeconds: busy},
+		Security: config.SecurityConfig{EmergencyNumbers: []string{"999", "112", "911"}},
+		Media:    config.MediaConfig{Codecs: opts.Codecs},
+		Limits:   config.LimitsConfig{MaxCalls: maxCalls, RingTimeoutSeconds: opts.RingSecs, DialTimeoutSeconds: opts.DialSecs},
 	}
 	if opts.SoundsDir != "" {
 		cfg.Sounds.Dir = opts.SoundsDir

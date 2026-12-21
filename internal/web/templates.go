@@ -25,12 +25,16 @@ const layout = `<!DOCTYPE html>
   <nav class="topbar-nav" aria-label="Main">
     <a href="/">Dashboard</a>
     <a href="/status">Status</a>
+    <a href="/calls">Calls</a>
+    <a href="/voicemail">Voicemail</a>
     <a href="/extensions">Extensions</a>
     <a href="/hunt">Hunt</a>
+    <a href="/menus">Menus</a>
     <a href="/conferences">Conferences</a>
     <a href="/paging">Paging</a>
     <a href="/phonebook">Phonebook</a>
     <a href="/trunks">Trunks</a>
+    <a href="/hours">Hours</a>
     {{ADMIN_NAV}}
     <a href="/settings">Settings</a>
   </nav>

@@ -1,6 +1,6 @@
 # VoIP PBX Server
 
-**Version: v0.2.3beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
+**Version: v0.2.4beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Go SIP PBX using [sipgo](https://github.com/emiago/sipgo) and [diago](https://github.com/emiago/diago).
 
@@ -22,9 +22,15 @@ Repository: [sappsys/VoIP_Server](https://github.com/sappsys/VoIP_Server)
 - Hold with music-on-hold (WAV loop), blind transfer (SIP REFER, or hang up after dialling the target), attended transfer
 - H.264 video passthrough between two extensions that both have `video_enabled`
 - Configurable star codes — redial, call return, transfer, park, DND (see below)
+- Voicemail with greetings, PIN, message light (MWI) and playback in the web UI, for extensions and shared by hunt groups
+- Call forwarding: always, busy, no answer, offline
+- Menus ("press 1 for…") 700–799, opening hours with holidays
+- Call recording, always or on request, with an announcement to both parties
+- Login protection, blocked callers, and limits on outside calls per extension
+- Searchable call log with CSV export; alerts when a trunk goes down
 - Remote phonebook (Yealink/Grandstream XML) — web UI to manage, served at `/phonebook/directory.xml`
-- **Dashboard** — extensions and trunks configured/registered, one line per trunk (state, last check) and per extension (registered line: contact, transport, device, expiry); refreshes every 5s
-- **Status page** — the same trunk and extension lines, active calls, calls over trunks (now and recent), call audit log (internal + trunk in/out), auto-refreshes every 5s
+- **Dashboard** — extensions and trunks configured/registered, one line per trunk (state, last check) and per extension (registered line: contact, transport, device, expiry); refreshes itself
+- **Status page** — the same trunk and extension lines, active calls, calls over trunks (now and recent), call audit log (internal + trunk in/out), refreshes itself
 - Web admin (default login `admin` / `admin`)
 
 See [OPERATIONS.md](OPERATIONS.md) for star codes, Yealink setup, and troubleshooting.
@@ -55,7 +61,9 @@ Music on hold is **not bundled** in this repo. After install, add your own royal
 | 100–499 | Extensions |
 | 500–599 | Hunt groups |
 | 600–699 | Conferences (PIN) |
+| 700–799 | Menus (web-managed) |
 | 90–99 + digits | Outbound via trunk prefix |
+| 999, 112, 911 | Emergency call over a trunk, without prefix |
 | *80–*99 | Paging groups (web-managed) |
 
 ## Configuration
@@ -64,7 +72,8 @@ Music on hold is **not bundled** in this repo. After install, add your own royal
 |--------------|---------|
 | `config.toml` | Server, limits, web, trunks, **feature star codes** |
 | `extensions/<ext>.toml` | Per-phone auth, DND state, video, call waiting |
-| `data/pbx.db` (SQLite) | Hunt, conferences, paging, trunk inbound routes, call history, web users |
+| `data/pbx.db` (SQLite) | Hunt, conferences, paging, menus, opening hours, trunk inbound routes, call history, web users, settings |
+| `data/voicemail/`, `data/menus/`, `data/recordings/` | Messages and greetings, menu greetings, recorded calls (always next to the database) |
 
 ### Feature star codes (`[features]` in config.toml)
 
@@ -79,6 +88,12 @@ Default codes (all configurable):
 | `*86<ext>` | Retrieve parked call (e.g. `*86101`) |
 | `*78` | DND on |
 | `*79` | DND off |
+| `*70` | Your voicemail; `*70<ext>` opens another mailbox with its PIN, `*70<group>` that of a hunt group |
+| `*71<ext>` | Leave a message without ringing the phone; also `*71<group>` |
+| `*72<number>` | Forward all calls; `*72` alone stops it |
+| `*74<number>` / `*75<number>` / `*76<number>` | Forward when busy / on no answer / when the phone is offline |
+| `*73` | Stop all forwarding |
+| `*68` | Start or stop recording: key it during the call |
 
 Example:
 
@@ -91,7 +106,18 @@ park = "*85"
 park_retrieve = "*86"
 dnd_activate = "*78"
 dnd_deactivate = "*79"
+voicemail = "*70"
+voicemail_leave = "*71"
+forward_always = "*72"
+forward_cancel = "*73"
+forward_busy = "*74"
+forward_no_answer = "*75"
+forward_offline = "*76"
+record = "*68"
 ```
+
+The codes from `voicemail` on are new. If your file does not have them, the defaults are used, except where
+you already use the same code for something else.
 
 `transfer_on_hangup` (default `true`): hanging up after dialling the target, with the
 other call on hold, transfers the held party. Set it to `false` to end the held call instead.
@@ -109,7 +135,12 @@ Values may be written with or without `*`. Codes must be unique. Reload via web 
 | `call_waiting` | Allow one extra call when at `max_simultaneous_calls` |
 | `max_simultaneous_calls` | Per-extension active call limit (default from `[limits] max_calls_per_extension`, 5) |
 | `video_enabled` | Allow video on calls with another extension that also has it |
-| `voicemail` | Reserved for future use |
+| `voicemail` | Unanswered calls can leave a message |
+| `voicemail_pin` | 4–15 digits that open the mailbox from other phones; without it only the extension's own phone can |
+| `forward_always`, `forward_busy`, `forward_no_answer`, `forward_offline` | Number that gets the calls: extension, group, menu, or an outside number with the trunk's prefix |
+| `ring_seconds` | How long the phone rings (default `[limits] ring_timeout_seconds`) |
+| `outside_calls`, `outside_numbers` | Outside calls: empty (all), `"none"`, `"only"` or `"except"` the numbers that start with one of the list |
+| `record_calls` | Empty (only with `*68`), `"outside"` or `"all"` |
 | `dnd` | Do not disturb (usually toggled via `*78` / `*79`) |
 
 ### Trunks
@@ -144,6 +175,9 @@ Set `external_host` in `config.toml` to your PBX LAN/WAN IP for correct SDP (nee
 - Callers that are neither an extension nor a trunk are refused (403).
 - Star codes, paging and trunk calls need a request from the extension's registered address, or its password.
 - Trunk callers cannot use star codes, paging or outbound trunks.
+- An address that keeps failing to log in is blocked, and unwanted callers can be: see the **Security** page.
+- `outside_calls` limits which outside numbers an extension can call, also by forwarding or transfer. The numbers in `[security] emergency_numbers` always work.
+- Emergency numbers (999, 112 and 911 unless changed) can be dialled without a trunk prefix. They go out over the trunk chosen under "Emergency calls" on the Trunks page, or, if that one is down or none is chosen, over the first enabled trunk that is not down. If you have an extension with the same number, such as 112, that extension rings instead.
 
 ### Voice codecs
 
@@ -173,7 +207,7 @@ Open **Status** in the web admin (or `/status`). The page shows:
 - Per-extension last-dialed / last-caller history
 - Call audit log with filters for internal, inbound trunk, and outbound trunk calls
 
-Live sections refresh every 5 seconds. The current release version is shown in the nav bar and on the status page.
+Live sections of the Dashboard and Status pages refresh every 5 seconds. Each user can change this on the **Settings** page, from every second to every minute, or switch it off. The current release version is shown in the nav bar and on the status page.
 
 ## Remote phonebook
 

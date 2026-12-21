@@ -94,12 +94,21 @@ func TestConferenceCRUD(t *testing.T) {
 
 func TestPagingGroupCRUD(t *testing.T) {
 	st := openTestDB(t)
-	if err := st.CreatePagingGroup("All Hands", "88", "unicast", "", 0); err != nil {
+	if err := st.CreatePagingGroup(PagingGroup{Name: "All Hands", Code: "88"}); err != nil {
 		t.Fatal(err)
 	}
 	g, err := st.GetPagingByCode("88")
 	if err != nil || g == nil || g.Name != "All Hands" {
 		t.Fatalf("paging: %+v err=%v", g, err)
+	}
+	if g.Codec != PageCodecPCMU {
+		t.Fatalf("default codec %q", g.Codec)
+	}
+	if err := st.UpdatePagingGroup(PagingGroup{ID: g.ID, Name: "All Hands", Code: "88", Mode: "multicast", MulticastAddress: "224.0.1.75:10001", Channel: 1, Codec: PageCodecG722, Phones: "yealink"}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ = st.GetPagingGroup(g.ID); g.Codec != PageCodecG722 || g.Phones != "yealink" || g.Channel != 1 || !g.Enabled || g.MulticastAddress != "224.0.1.75:10001" {
+		t.Fatalf("updated: %+v", g)
 	}
 	if err := st.SetPagingMembers(g.ID, []string{"101", "102"}); err != nil {
 		t.Fatal(err)

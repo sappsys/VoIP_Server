@@ -54,6 +54,12 @@ func (s *Server) dialNumber(ctx context.Context, route router.Route, number, fro
 
 	var leg *diago.DialogClientSession
 	var err error
+	if e := s.extensions()[number]; route.Kind == router.KindExtension && e != nil && e.Enabled && e.ForwardAlways != "" {
+		if err := s.CheckDestination(e.ForwardAlways, e); err == nil {
+			number = e.ForwardAlways
+			route = router.RouteDial(number, s.codes())
+		}
+	}
 	switch route.Kind {
 	case router.KindExtension:
 		e, ok := s.extensions()[number]
@@ -71,7 +77,7 @@ func (s *Server) dialNumber(ctx context.Context, route router.Route, number, fro
 		leg, err = call.InviteExtension(ctx, s.inviteDialer(), s.reg, number, opts,
 			diago.InviteOptions{Headers: opts.Headers, OnResponse: onResponse}, nil)
 	case router.KindHunt:
-		g, gerr := s.loadGroup(number)
+		g, _, gerr := s.loadGroup(number)
 		if gerr != nil {
 			return nil, "", &dialError{sip.StatusNotFound, "Not Found"}
 		}
@@ -103,6 +109,10 @@ func (s *Server) transferRequest(ac *call.ActiveCall, ext string, byCaller bool,
 		Dial: func(ctx context.Context) (call.Leg, string, error) {
 			if number == ext {
 				return nil, "", &dialError{sip.StatusBusyHere, "Busy Here"}
+			}
+			if !s.mayDial(ext, route) {
+				s.log.Warn("transfer refused: number not allowed", "from", ext, "to", number)
+				return nil, "", &dialError{sip.StatusForbidden, "Forbidden"}
 			}
 			s.logCall(heldExt, number, "", "transfer", "", "")
 			return s.dialNumber(ctx, route, number, heldExt, onResponse)

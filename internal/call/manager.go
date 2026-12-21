@@ -84,6 +84,31 @@ func (m *Manager) TryAcquire(id, caller, callee, callerName string, exts map[str
 	return s, nil
 }
 
+// SetCallee gives a call whose callee is not reached yet another one to ring. The
+// limit of the new callee is checked and its slot taken under one lock.
+func (m *Manager) SetCallee(id, callee string, exts map[string]*config.Extension) error {
+	m.mu.Lock()
+	s, ok := m.byID[id]
+	if !ok || s.Callee == callee {
+		m.mu.Unlock()
+		return nil
+	}
+	if err := m.checkExtensionLimitLocked(callee, exts); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	old := s.Callee
+	m.addLocked(old, -1)
+	m.addLocked(callee, 1)
+	m.byID[id] = &Session{ID: id, Caller: s.Caller, Callee: callee, CallerName: s.CallerName}
+	notify := m.onChange
+	m.mu.Unlock()
+	if notify != nil {
+		notify(old, callee)
+	}
+	return nil
+}
+
 func (m *Manager) checkExtensionLimitLocked(ext string, exts map[string]*config.Extension) error {
 	e, ok := exts[ext]
 	if !ok {
