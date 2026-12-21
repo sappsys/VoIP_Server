@@ -8,6 +8,8 @@ an `alpha` or `beta` prerelease suffix.
 
 ## [Unreleased]
 
+## [v0.2.2beta] - 2026-12-21
+
 ### Fixed
 
 - Park (`*85`) keyed during a call did nothing: only `*85` dialled as a new call parked. Keyed during the call (RFC 4733 DTMF), it now parks the call in the keying extension's slot. The digits still reach the other party
