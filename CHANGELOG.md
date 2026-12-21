@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with
 an `alpha` or `beta` prerelease suffix.
 
+## [Unreleased]
+
 ## [v0.2.1beta] - 2026-12-21
 
 ### Added
