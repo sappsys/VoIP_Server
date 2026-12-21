@@ -1,6 +1,6 @@
 # VoIP PBX Server
 
-**Version: v0.2.3beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
+**Version: v0.2.2beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Go SIP PBX using [sipgo](https://github.com/emiago/sipgo) and [diago](https://github.com/emiago/diago).
 
