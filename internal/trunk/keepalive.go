@@ -159,7 +159,7 @@ func (h *Handler) maintainTrunkOptions(ctx context.Context, client *sipgo.Client
 			return
 		}
 		current := h.trunkByID(t.ID)
-		if current == nil || !current.Enabled {
+		if current == nil || !current.Enabled || h.isLeaving() {
 			return
 		}
 		if !current.Pings() {
@@ -393,6 +393,8 @@ func (h *Handler) registerSession(ctx context.Context, dg *diago.Diago, t config
 	if err != nil {
 		return err
 	}
+	// Names this PBX in the provider's list of registered devices.
+	rtx.Origin.AppendHeader(sip.NewHeader("User-Agent", RegisterUserAgent))
 	if err := rtx.Register(ctx); err != nil {
 		var refused *diago.RegisterResponseError
 		if !errors.As(err, &refused) && ctx.Err() == nil {
@@ -407,5 +409,90 @@ func (h *Handler) registerSession(ctx context.Context, dg *diago.Diago, t config
 	if h.Log != nil {
 		h.Log.Info("trunk register ok", "trunk", t.Name, "server", t.Server, "expires_sec", int(expiry.Seconds()))
 	}
-	return rtx.QualifyLoop(ctx)
+	loopCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	ar := &activeRegister{stop: stop, done: make(chan struct{})}
+	if !h.trackRegister(t.ID, ar) {
+		stop()
+	}
+	err = rtx.QualifyLoop(loopCtx)
+	if loopCtx.Err() == nil {
+		h.untrackRegister(t.ID, ar)
+		return err // the refresh failed: the caller registers afresh
+	}
+	// Stopped on purpose: a binding left behind would ring this PBX a second time
+	// on every call until it expires, after a restart from a new Call-ID.
+	h.unregister(rtx, t)
+	h.untrackRegister(t.ID, ar)
+	return nil
+}
+
+// RegisterUserAgent is the User-Agent of trunk registrations.
+const RegisterUserAgent = "Voip-Server"
+
+const unregisterTimeout = 2 * time.Second
+
+func (h *Handler) unregister(rtx *diago.RegisterTransaction, t config.TrunkConfig) {
+	ctx, cancel := context.WithTimeout(context.Background(), unregisterTimeout)
+	defer cancel()
+	if err := rtx.UnregisterContact(ctx); err != nil {
+		if h.Log != nil {
+			h.Log.Warn("trunk unregister failed", "trunk", t.Name, "server", t.Server, "error", err)
+		}
+		return
+	}
+	if h.Log != nil {
+		h.Log.Info("trunk unregistered", "trunk", t.Name, "server", t.Server)
+	}
+}
+
+// trackRegister records a registration being kept up. It returns false once the
+// PBX is stopping.
+func (h *Handler) trackRegister(id int, ar *activeRegister) bool {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
+	if h.regs == nil {
+		h.regs = map[int]*activeRegister{}
+	}
+	h.regs[id] = ar
+	return !h.leaving
+}
+
+func (h *Handler) untrackRegister(id int, ar *activeRegister) {
+	h.regMu.Lock()
+	if h.regs[id] == ar {
+		delete(h.regs, id)
+	}
+	h.regMu.Unlock()
+	close(ar.done)
+}
+
+// Unregister removes every trunk registration from its provider and registers no
+// more. Call it while SIP is still running, before stopping.
+func (h *Handler) Unregister(timeout time.Duration) {
+	if h == nil {
+		return
+	}
+	h.regMu.Lock()
+	h.leaving = true
+	var waiting []*activeRegister
+	for _, ar := range h.regs {
+		ar.stop()
+		waiting = append(waiting, ar)
+	}
+	h.regMu.Unlock()
+	deadline := time.After(timeout)
+	for _, ar := range waiting {
+		select {
+		case <-ar.done:
+		case <-deadline:
+			return
+		}
+	}
+}
+
+func (h *Handler) isLeaving() bool {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
+	return h.leaving
 }

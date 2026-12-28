@@ -162,7 +162,7 @@ URL: `http://<server>:7030` (default `admin` / `admin`).
 | Dashboard | Extensions and trunks configured/registered, one line per trunk and per extension (live) |
 | Extensions | Create/edit extension TOML files |
 | Hunt / Conferences / Paging | SQLite-managed features |
-| Trunks | Add/edit/delete trunks (files in `trunks/`), inbound route targets; `config.toml` trunks are read-only here |
+| Trunks | Add/edit/delete trunks (files in `trunks/`), inbound routing rules per trunk, emergency trunk; `config.toml` trunks are read-only here |
 | Calls | Search the call log, export it as CSV, block callers, recordings |
 | Voicemail | Messages and greetings |
 | Menus | "Press 1 for…" menus on 700–799 |
@@ -180,10 +180,13 @@ Change the default passwords before production.
 
 ### Where trunk calls go
 
-Each trunk's route (Trunks page) says who gets its calls: all extensions, an extension, a hunt group, or a menu or other number. Two more choices can stay on their default, the first in each list. "Another number…", the last, is for numbers that are not in the list, such as a mobile with the trunk's prefix.
+The Inbound routing panel on the Trunks page holds one rule per trunk, so that each trunk can send its calls somewhere else. A rule names its trunk; a trunk without a rule rings all extensions, with busy tone if nobody answers. Edit moves a rule to a trunk that has none yet; Delete returns the trunk to the default.
 
-- **If nobody answers**: a number, a menu, or `*71<ext>` for a mailbox. An extension with voicemail takes the message itself.
-- **When closed**: used outside the opening hours, on holidays, or while the Hours page is set to Closed. "Same as when open" means that calls ring as usual. Opening hours use the server's time, which the Hours page shows.
+Each destination is two dropdowns: first what kind (Extension, Hunt group, Menu, Conference, Voicemail, or Another number…), then which of the configured ones. Only kinds that have something configured are offered. The first choice of the first dropdown is the default and can always be chosen again. "Another number…" is for numbers that are not in the lists, such as a mobile with the trunk's prefix.
+
+- **Calls ring**: all extensions (the default), or the destination chosen.
+- **If nobody answers (when open)**: a number, a menu, or a mailbox. An extension with voicemail takes the message itself. The default is busy tone. While closed it is not used: a closed destination that does not answer follows its own setting, such as a hunt group's "If nobody answers" or an extension's forwarding and voicemail.
+- **When closed**: used outside the opening hours, on holidays, or while the Hours page is set to Closed. "Same as when open" means that calls ring as usual. "No answer" leaves them unanswered: no phone rings and no message can be left; the caller hears ringing for the ring time, then busy tone, as for an extension on do not disturb. Opening hours use the server's time, which the Hours page shows.
 
 ### Menus
 

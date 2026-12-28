@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,6 +258,7 @@ func TestMenusHoursSecurityAndRoutes(t *testing.T) {
 	bad("/menus/save", url.Values{"number": {"800"}})
 	bad("/menus/save", url.Values{"number": {"700"}}) // exists
 
+	ok("/trunks/save", trunkFormValues("Provider", "90"))
 	ok("/trunks/route", url.Values{"trunk_id": {"1"}, "route_type": {"number"}, "route_target": {"700"}, "closed": {"*71101"}, "no_answer": {"102"}})
 	if rt, _ := st.GetTrunkRoute(1); rt.RouteTarget != "700" || rt.Closed != "*71101" || rt.NoAnswer != "102" {
 		t.Fatalf("route %+v", rt)
@@ -314,7 +316,7 @@ func TestGroupVoicemail(t *testing.T) {
 	if g == nil || !g.Voicemail || g.VoicemailPIN != "2468" {
 		t.Fatalf("group = %+v", g)
 	}
-	if _, page := getStatus(t, s, admin, "/hunt?edit=1"); strings.Contains(page, "2468") || !strings.Contains(page, `value="*71500">*71500 – voicemail of group Sales`) {
+	if _, page := getStatus(t, s, admin, "/hunt?edit=1"); strings.Contains(page, "2468") || !strings.Contains(page, `value="*71500">500 – group Sales`) {
 		t.Fatal("the form shows the PIN, or does not offer the mailbox as a destination")
 	}
 	form.Set("id", "1")
@@ -376,14 +378,30 @@ func TestDefaultsCanBeChosenAgain(t *testing.T) {
 		if !ok || !strings.Contains(list, `<option value=""`) || strings.Index(list, ">"+def+"<") != strings.Index(list, "<option")+strings.Index(list[strings.Index(list, "<option"):], ">") {
 			t.Fatalf("%s: %s does not start with %q: %s", path, name, def, list)
 		}
-		for _, o := range strings.Split(list, "<option ")[1:] {
-			if strings.Contains(o, " selected>") {
-				v, _, _ := strings.Cut(strings.TrimPrefix(o, `value="`), `"`)
-				return v
+		selected := func(list string) (string, bool) {
+			for _, o := range strings.Split(list, "<option ")[1:] {
+				if strings.Contains(o, " selected>") {
+					v, _, _ := strings.Cut(strings.TrimPrefix(o, `value="`), `"`)
+					return v, true
+				}
 			}
+			return "", false
 		}
-		t.Fatalf("%s: nothing is chosen in %s", path, name)
-		return ""
+		v, found := selected(list)
+		if !found {
+			t.Fatalf("%s: nothing is chosen in %s", path, name)
+		}
+		if !slices.ContainsFunc(destKinds, func(k destKind) bool { return k.key == v }) || name == "extension" {
+			return v
+		}
+		// A kind: the number is chosen in the dropdown of that kind.
+		_, items, ok := strings.Cut(page, `<select name="`+name+`_`+v+`"`)
+		items, _, _ = strings.Cut(items, "</select>")
+		n, found := selected(items)
+		if !ok || !found {
+			t.Fatalf("%s: %s is %q, but none of that kind is chosen", path, name, v)
+		}
+		return n
 	}
 	saveExt(t, s, config.Extension{Extension: "101", Voicemail: true})
 	saveExt(t, s, config.Extension{Extension: "102"})
@@ -407,9 +425,10 @@ func TestDefaultsCanBeChosenAgain(t *testing.T) {
 		form                  url.Values
 		value                 string
 	}{
-		{"/trunks", "/trunks/route", "route_target", "All extensions", route, "500"},
-		{"/trunks", "/trunks/route", "no_answer", "Busy tone", route, "*71101"},
-		{"/trunks", "/trunks/route", "closed", "Same as when open", route, "700"},
+		{"/trunks?rule=1", "/trunks/route", "route_target", "All extensions", route, "500"},
+		{"/trunks?rule=1", "/trunks/route", "no_answer", "Busy tone", route, "*71101"},
+		{"/trunks?rule=1", "/trunks/route", "closed", "Same as when open", route, "700"},
+		{"/trunks?rule=1", "/trunks/route", "closed", "Same as when open", route, "no-answer"},
 		{"/hunt?edit=1", "/hunt/save", "no_answer", "Voicemail if switched on, otherwise busy tone", hunt, "102"},
 		{"/menus?edit=1", "/menus/save", "key0", "Not used", menu, "101"},
 		{"/menus?edit=1", "/menus/save", "timeout_target", "Nobody: ask three times, then hang up", menu, "500"},

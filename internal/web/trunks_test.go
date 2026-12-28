@@ -302,11 +302,11 @@ func TestAllExtensionsRouteDropsTarget(t *testing.T) {
 		if err != nil || rt == nil || rt.RouteType != tc.kind || rt.RouteTarget != tc.want {
 			t.Errorf("%s: saved %+v (%v), want target %q", tc.kind, rt, err, tc.want)
 		}
-		want := `<option value="other" selected>Another number…</option></select><input class="dest-other" name="route_target_other"`
+		want := `<input class="dest-other" name="route_target_other" autocomplete="off" aria-label="Another number" placeholder="with the trunk's prefix, e.g. 9001632960123" value="110">`
 		if tc.want == "" {
-			want = `<select name="route_target" autocomplete="off"><option value="" selected>All extensions</option>`
+			want = `<select name="route_target" class="dest-kind" autocomplete="off"><option value="" selected>All extensions</option>`
 		}
-		if page := get(t, s, cookie, "/trunks"); !strings.Contains(page, want) {
+		if page := get(t, s, cookie, "/trunks?rule=1"); !strings.Contains(page, want) {
 			t.Errorf("%s: the page does not show %q as chosen", tc.kind, tc.want)
 		}
 	}
@@ -370,3 +370,93 @@ func TestEmergencyTrunkPreference(t *testing.T) {
 		t.Error("the preference for a deleted trunk was kept")
 	}
 }
+
+// Inbound routing has its own panel: each rule names its trunk, can move to another
+// trunk without a rule, and is deleted on its own.
+func TestInboundRoutingRules(t *testing.T) {
+	s, st, _ := testWebServer(t)
+	s.config().Features.VoicemailLeave = "*71"
+	saveExt(t, s, config.Extension{Extension: "101", DisplayName: "Andy", Voicemail: true})
+	cookie := loginAs(t, s, "admin")
+	for _, p := range []string{"90", "91"} {
+		if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("T"+p, p)); rr.Code != http.StatusSeeOther {
+			t.Fatalf("add %s: %d %s", p, rr.Code, rr.Body)
+		}
+	}
+	trunkChoices := func(page string) string {
+		_, list, _ := strings.Cut(page, `<select name="trunk_id" required>`)
+		list, _, _ = strings.Cut(list, "</select>")
+		return list
+	}
+	page := get(t, s, cookie, "/trunks")
+	if strings.Contains(page, "<th>Inbound route</th>") || !strings.Contains(page, "<h2>Inbound routing</h2>") {
+		t.Fatal("the rules are not in a panel of their own")
+	}
+	if c := trunkChoices(page); !strings.Contains(c, "T90 (90)") || !strings.Contains(c, "T91 (91)") {
+		t.Fatalf("trunks offered: %s", c)
+	}
+	for _, kind := range []string{`<option value="ext">Extension</option>`, `<option value="vm">Voicemail</option>`, `<option value="no-answer">No answer</option>`,
+		`<select name="no_answer_vm" class="dest-item dest-vm"`, `<option value="*71101">101 – Andy</option>`} {
+		if !strings.Contains(page, kind) {
+			t.Errorf("form lacks %s", kind)
+		}
+	}
+
+	rule := url.Values{"trunk_id": {"2"}, "route_target": {"ext"}, "route_target_ext": {"101"},
+		"no_answer": {"vm"}, "no_answer_vm": {"*71101"}, "closed": {store.ClosedNoAnswer}}
+	if rr := post(t, s, cookie, "/trunks/route", rule); rr.Code != http.StatusSeeOther {
+		t.Fatalf("save: %d %s", rr.Code, rr.Body)
+	}
+	if rt, _ := st.GetTrunkRoute(2); rt == nil || rt.RouteType != "extension" || rt.RouteTarget != "101" || rt.NoAnswer != "*71101" || rt.Closed != store.ClosedNoAnswer {
+		t.Fatalf("rule = %+v", rt)
+	}
+	if must(st.HasTrunkRoute(1)) {
+		t.Fatal("trunk 1 got a rule too")
+	}
+	page = get(t, s, cookie, "/trunks")
+	if !strings.Contains(page, "<td>T91 (91)</td><td>101 – Andy</td><td>voicemail of 101 – Andy</td><td>No answer</td>") {
+		t.Error("the rule is not listed as saved")
+	}
+	if !strings.Contains(page, "<th>If nobody answers (when open)</th>") || !strings.Contains(page, "<label>If nobody answers (when open)</label>") {
+		t.Error("the rule does not say that If nobody answers is for when open")
+	}
+	if c := trunkChoices(page); strings.Contains(c, "T91") || !strings.Contains(c, "T90") {
+		t.Errorf("a trunk with a rule is offered for a new one: %s", c)
+	}
+
+	// Moved to trunk 1 by its edit form.
+	rule.Set("old_trunk_id", "2")
+	rule.Set("trunk_id", "1")
+	if rr := post(t, s, cookie, "/trunks/route", rule); rr.Code != http.StatusSeeOther {
+		t.Fatalf("move: %d %s", rr.Code, rr.Body)
+	}
+	if a := must(st.GetTrunkRoute(1)); a == nil || a.RouteTarget != "101" || must(st.HasTrunkRoute(2)) {
+		t.Fatalf("after moving: trunk 1 %+v, trunk 2 still has one: %v", a, must(st.HasTrunkRoute(2)))
+	}
+	// Not onto a trunk that has a rule of its own.
+	if rr := post(t, s, cookie, "/trunks/route", url.Values{"trunk_id": {"2"}}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("rule for 2: %d %s", rr.Code, rr.Body)
+	}
+	rule.Set("old_trunk_id", "1")
+	rule.Set("trunk_id", "2")
+	for name, v := range map[string]url.Values{
+		"onto a trunk with a rule": rule,
+		"unknown trunk":            {"trunk_id": {"9"}},
+		"kind without a choice":    {"trunk_id": {"1"}, "route_target": {"ext"}},
+	} {
+		if rr := post(t, s, cookie, "/trunks/route", v); rr.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", name, rr.Code)
+		}
+	}
+	if a := must(st.GetTrunkRoute(1)); a == nil || a.RouteTarget != "101" {
+		t.Fatalf("a refused move changed the rule: %+v", a)
+	}
+	if rr := post(t, s, cookie, "/trunks/route/delete", url.Values{"trunk_id": {"1"}}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d", rr.Code)
+	}
+	if must(st.HasTrunkRoute(1)) {
+		t.Fatal("deleted rule still there")
+	}
+}
+
+func must[T any](v T, _ error) T { return v }

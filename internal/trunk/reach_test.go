@@ -22,6 +22,13 @@ type provider struct {
 	nonce string
 	mu    sync.Mutex
 	seen  map[sip.RequestMethod]int
+	regs  []*sip.Request // REGISTERs received, challenged ones included
+}
+
+func (p *provider) registers() []*sip.Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*sip.Request(nil), p.regs...)
 }
 
 func (p *provider) count(m sip.RequestMethod) int {
@@ -46,6 +53,9 @@ func startProvider(t *testing.T, addr, nonce string) (*provider, net.PacketConn)
 	answer := func(req *sip.Request, tx sip.ServerTransaction) {
 		p.mu.Lock()
 		p.seen[req.Method]++
+		if req.Method == sip.REGISTER {
+			p.regs = append(p.regs, req.Clone())
+		}
 		p.mu.Unlock()
 		code, reason := 200, "OK"
 		auth := req.GetHeader("Authorization")

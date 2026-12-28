@@ -217,9 +217,18 @@ tbody tr:hover { background: var(--surface-2); }
 .alert-banner a { font-weight: 600; }
 .inline-form-row input, .inline-form-row select { width: auto; min-width: 150px; max-width: 260px; flex: 1 1 150px; min-height: 36px; padding: .35rem .75rem; font-size: .88rem; }
 /* All extensions: there is no target to enter. */
-/* The box for another number. Browsers without :not(:has()) always show it. */
-select:not(:has(option[value="other"]:checked)) + .dest-other { display: none; }
-.field .dest-other { margin-top: .4rem; }
+/* A destination: its kind, then the one of that kind, or a box for another number.
+   Only the second dropdown of the kind chosen is shown. */
+.dest { display: flex; flex-direction: column; gap: .4rem; min-width: 0; }
+.dest > .dest-item, .dest > .dest-other { display: none; }
+/* Their labels stay in line whichever second dropdown is showing. */
+.form-stack:has(.dest) { align-items: start; }
+.dest:has(> .dest-kind option[value="ext"]:checked) > .dest-ext,
+.dest:has(> .dest-kind option[value="group"]:checked) > .dest-group,
+.dest:has(> .dest-kind option[value="menu"]:checked) > .dest-menu,
+.dest:has(> .dest-kind option[value="conf"]:checked) > .dest-conf,
+.dest:has(> .dest-kind option[value="vm"]:checked) > .dest-vm,
+.dest:has(> .dest-kind option[value="other"]:checked) > .dest-other { display: block; }
 .check-field { display: flex; width: fit-content; align-items: center; gap: .75rem; font-size: .93rem; cursor: pointer; }
 input[type="checkbox"] {
   appearance: none;

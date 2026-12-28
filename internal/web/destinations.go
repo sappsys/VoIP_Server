@@ -13,101 +13,162 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/config"
 )
 
-// destinations are the numbers of the PBX that calls can be sent to, in groups.
+// destinations are the numbers of the PBX that calls can be sent to, by kind.
 type destinations []destination
 
-type destination struct{ group, number, name string }
+// owner is, for a mailbox, the extension or group whose it is.
+type destination struct{ kind, number, name, owner string }
+
+// destKind is a kind of destination: the first dropdown of a choice offers the kinds,
+// the second the configured ones of that kind.
+type destKind struct{ key, label string }
+
+// destKinds in the order they are offered. Their keys are not numbers, so that a
+// number posted directly still reads as itself.
+var destKinds = []destKind{
+	{"ext", "Extension"}, {"group", "Hunt group"}, {"menu", "Menu"},
+	{"conf", "Conference"}, {"vm", "Voicemail"},
+}
 
 // otherNumber is the choice that shows a box for a number that is not in the list.
 const otherNumber = "other"
 
 func (s *Server) destinations() destinations {
 	var d destinations
-	add := func(group, number, name string) { d = append(d, destination{group, number, name}) }
+	add := func(kind, number, name string) { d = append(d, destination{kind: kind, number: number, name: name}) }
 	exts, _ := s.loadExtensions()
 	numbers := sortedExtensions(exts)
 	for _, n := range numbers {
-		add("Extensions", n, exts[n].DisplayName)
+		add("ext", n, exts[n].DisplayName)
 	}
 	groups, _ := s.store.ListHuntGroups()
 	for _, g := range groups {
-		add("Hunt groups", g.Number, g.Name)
+		add("group", g.Number, g.Name)
 	}
 	menus, _ := s.store.ListAttendants()
 	for _, m := range menus {
-		add("Menus", m.Number, m.Name)
+		add("menu", m.Number, m.Name)
 	}
 	rooms, _ := s.store.ListConferences()
 	for _, c := range rooms {
-		add("Conferences", c.Number, c.Name)
+		add("conf", c.Number, c.Name)
 	}
 	if code := s.config().Features.FeatureCodes().VoicemailLeave; code != "" {
 		for _, n := range numbers {
 			if exts[n].Voicemail {
-				add("Voicemail", code+n, "voicemail of "+cmp.Or(exts[n].DisplayName, n))
+				d = append(d, destination{"vm", code + n, exts[n].DisplayName, n})
 			}
 		}
 		for _, g := range groups {
 			if g.Voicemail {
-				add("Voicemail", code+g.Number, "voicemail of group "+cmp.Or(g.Name, g.Number))
+				d = append(d, destination{"vm", code + g.Number, "group " + cmp.Or(g.Name, g.Number), g.Number})
 			}
 		}
 	}
 	return d
 }
 
-func (d destinations) field(label, name, current, def, self string) string {
-	return field(label, d.choose(name, current, def, self))
+func (d destinations) field(label, name, current, def, self string, extras ...[2]string) string {
+	return field(label, d.choose(name, current, def, self, extras...))
 }
 
-// choose is a dropdown of numbers. Its first choice, def, is what happens without a
-// number, so that it can always be chosen again. The last one is any other number,
-// typed into a box that the style sheet shows only then. self, the number the setting
-// belongs to, is not offered.
-func (d destinations) choose(name, current, def, self string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, `<select name="%s" autocomplete="off"><option value=""%s>%s</option>`, name, selectedAttr(current == ""), html.EscapeString(def))
-	group, listed := "", current == ""
+// label is how a number is shown: with the name of what it calls, if known.
+func (d destinations) label(number string) string {
+	for _, o := range d {
+		if o.number != number {
+			continue
+		}
+		if o.kind == "vm" {
+			return "voicemail of " + o.itemLabel()
+		}
+		return o.itemLabel()
+	}
+	return number
+}
+
+// itemLabel is how a destination is offered in the dropdown of its kind. A mailbox
+// goes by its owner: its own number is the voicemail code in front of that.
+func (o destination) itemLabel() string {
+	number := cmp.Or(o.owner, o.number)
+	if o.name != "" && o.name != number {
+		return number + " – " + o.name
+	}
+	return number
+}
+
+// choose is two dropdowns: what kind of destination, then which one of that kind.
+// The first choice, def, is what happens without a number, so that it can always be
+// chosen again; extras are further choices that are not numbers. The last kind is any
+// other number, typed into a box. The style sheet shows only the second dropdown or
+// box of the kind chosen. self, the number the setting belongs to, is not offered.
+func (d destinations) choose(name, current, def, self string, extras ...[2]string) string {
+	byKind := map[string][]destination{}
+	kind := ""
 	for _, o := range d {
 		if o.number == self && self != "" {
 			continue
 		}
-		if o.group != group {
-			if group != "" {
-				b.WriteString(`</optgroup>`)
-			}
-			group = o.group
-			fmt.Fprintf(&b, `<optgroup label="%s">`, html.EscapeString(group))
+		byKind[o.kind] = append(byKind[o.kind], o)
+		if o.number == current && kind == "" {
+			kind = o.kind
 		}
-		label := o.number
-		if o.name != "" && o.name != o.number {
-			label += " – " + o.name
-		}
-		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, html.EscapeString(o.number), selectedAttr(o.number == current), html.EscapeString(label))
-		listed = listed || o.number == current
 	}
-	if group != "" {
-		b.WriteString(`</optgroup>`)
+	for _, x := range extras {
+		if x[0] == current {
+			kind = current
+		}
 	}
 	typed := ""
-	if !listed {
-		typed = current
+	if current != "" && kind == "" {
+		kind, typed = otherNumber, current
 	}
-	fmt.Fprintf(&b, `<option value="%s"%s>Another number…</option></select>`, otherNumber, selectedAttr(!listed))
+	var b strings.Builder
+	b.WriteString(`<span class="dest">`)
+	fmt.Fprintf(&b, `<select name="%s" class="dest-kind" autocomplete="off"><option value=""%s>%s</option>`, name, selectedAttr(kind == ""), html.EscapeString(def))
+	for _, x := range extras {
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, html.EscapeString(x[0]), selectedAttr(kind == x[0]), html.EscapeString(x[1]))
+	}
+	for _, k := range destKinds {
+		if len(byKind[k.key]) > 0 {
+			fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, k.key, selectedAttr(kind == k.key), k.label)
+		}
+	}
+	fmt.Fprintf(&b, `<option value="%s"%s>Another number…</option></select>`, otherNumber, selectedAttr(kind == otherNumber))
+	for _, k := range destKinds {
+		if len(byKind[k.key]) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, `<select name="%s_%s" class="dest-item dest-%s" autocomplete="off" aria-label="%s">`, name, k.key, k.key, k.label)
+		for _, o := range byKind[k.key] {
+			fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, html.EscapeString(o.number), selectedAttr(kind == k.key && o.number == current), html.EscapeString(o.itemLabel()))
+		}
+		b.WriteString(`</select>`)
+	}
 	fmt.Fprintf(&b, `<input class="dest-other" name="%s_other" autocomplete="off" aria-label="Another number" placeholder="with the trunk's prefix, e.g. 9001632960123"%s>`, name, valAttr(typed))
+	b.WriteString(`</span>`)
 	return b.String()
 }
 
-// chosen reads a field made by choose; empty is the default.
+// chosen reads a field made by choose; empty is the default. A number or an extra
+// choice posted directly reads as itself.
 func chosen(r *http.Request, name string) (string, error) {
-	number := strings.TrimSpace(r.FormValue(name))
-	if number != otherNumber {
-		return number, nil
+	v := strings.TrimSpace(r.FormValue(name))
+	if v == otherNumber {
+		if v = strings.TrimSpace(r.FormValue(name + "_other")); v == "" {
+			return "", errors.New("enter the other number, or choose one from the list")
+		}
+		return v, nil
 	}
-	if number = strings.TrimSpace(r.FormValue(name + "_other")); number == "" {
-		return "", errors.New("enter the other number, or choose one from the list")
+	for _, k := range destKinds {
+		if v == k.key {
+			n := strings.TrimSpace(r.FormValue(name + "_" + k.key))
+			if n == "" {
+				return "", fmt.Errorf("choose which %s", strings.ToLower(k.label))
+			}
+			return n, nil
+		}
 	}
-	return number, nil
+	return v, nil
 }
 
 // extensionOptions offers the extensions, and none. current stays on offer even if it
@@ -158,7 +219,7 @@ func (s *Server) usedBy(number string) string {
 	routes, _ := s.store.ListTrunkRoutes()
 	for _, r := range routes {
 		if r.RouteType != "all" && r.RouteTarget == number || r.NoAnswer == number || r.Closed == number {
-			return fmt.Sprintf("the route of trunk %d", r.TrunkID)
+			return fmt.Sprintf("the inbound rule of trunk %d", r.TrunkID)
 		}
 	}
 	groups, _ := s.store.ListHuntGroups()

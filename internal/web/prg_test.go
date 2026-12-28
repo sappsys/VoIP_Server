@@ -21,6 +21,9 @@ func TestMutationHandlersRedirect(t *testing.T) {
 	s.extDir = extDir
 	cookie := loginAs(t, s, "admin")
 	h := s.Handler()
+	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "90")); rr.Code != http.StatusSeeOther {
+		t.Fatalf("add trunk: %d", rr.Code)
+	}
 
 	cases := []struct {
 		path   string

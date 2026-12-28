@@ -39,6 +39,7 @@ type Server struct {
 	calls      *call.Manager
 	registry   *call.Registry
 	callLogs   sync.Map // caller dialog ID -> *callLog, while the call lasts
+	forks      forkGuard
 	recordings sync.Map // *recording.Writer -> *activeRecording
 	guard      *guard.Guard
 	pins       pinGuard
@@ -302,6 +303,12 @@ func (s *Server) HangupAll() {
 		}()
 	}
 	wg.Wait()
+}
+
+// LeaveTrunks removes this PBX's registrations from its providers, so that none is
+// left to ring it twice after a restart. Call it before SIP stops.
+func (s *Server) LeaveTrunks() {
+	s.trunk.Unregister(3 * time.Second)
 }
 
 // Close stops SIP and waits for registration work still using the store, which

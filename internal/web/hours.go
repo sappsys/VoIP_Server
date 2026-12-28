@@ -28,7 +28,7 @@ func (s *Server) handleHours(w http.ResponseWriter, r *http.Request) {
 	if !open {
 		state = badge("badge-warn", "closed")
 	}
-	body := pageHeader("Opening hours", "Outside them, incoming calls go where the trunk's route says under “When closed”, on the <a href=\"/trunks\">Trunks</a> page.") +
+	body := pageHeader("Opening hours", "Outside them, incoming calls go where the trunk's rule says under “When closed”, in Inbound routing on the <a href=\"/trunks\">Trunks</a> page.") +
 		panel("Now", fmt.Sprintf(`<p>%s <span class="cell-detail">%s · the server's time is %s</span></p>`, state, html.EscapeString(why), html.EscapeString(now.Format("Monday 15:04 MST"))))
 
 	if admin {

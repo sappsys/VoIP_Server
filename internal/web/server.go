@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -153,6 +154,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/paging/delete", s.auth(s.handlePagingDelete))
 	mux.HandleFunc("/trunks", s.auth(s.handleTrunks))
 	mux.HandleFunc("/trunks/route", s.auth(s.handleTrunkRouteSave))
+	mux.HandleFunc("/trunks/route/delete", s.auth(s.handleTrunkRouteDelete))
 	mux.HandleFunc("/trunks/emergency", s.auth(s.handleEmergencyTrunk))
 	mux.HandleFunc("/trunks/save", s.auth(s.handleTrunkSave))
 	mux.HandleFunc("/trunks/delete", s.auth(s.handleTrunkDelete))
@@ -845,11 +847,21 @@ func (s *Server) handleTrunkRouteSave(w http.ResponseWriter, r *http.Request) {
 	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
 	}
-	trunkID := 0
-	fmt.Sscan(r.FormValue("trunk_id"), &trunkID)
+	trunkID, err := strconv.Atoi(r.FormValue("trunk_id"))
+	if _, ok := s.config().TrunkByIDAny(trunkID); err != nil || !ok {
+		s.saved(w, r, errors.New("choose the trunk the rule is for"), "")
+		return
+	}
+	oldID, _ := strconv.Atoi(r.FormValue("old_trunk_id"))
+	if oldID != 0 && oldID != trunkID {
+		if taken, err := s.store.HasTrunkRoute(trunkID); err != nil || taken {
+			s.saved(w, r, fmt.Errorf("trunk %d already has a rule: change that one", trunkID), "")
+			return
+		}
+	}
 	target, err := chosen(r, "route_target")
 	if err != nil {
-		s.saved(w, r, err, "")
+		s.saved(w, r, fmt.Errorf("Calls ring: %w", err), "")
 		return
 	}
 	route := store.TrunkRoute{TrunkID: trunkID, RouteType: r.FormValue("route_type"), RouteTarget: target}
@@ -862,26 +874,52 @@ func (s *Server) handleTrunkRouteSave(w http.ResponseWriter, r *http.Request) {
 		s.saved(w, r, errors.New("enter the extension or group that gets the calls"), "")
 		return
 	}
-	old, err := s.store.GetTrunkRoute(trunkID)
+	old, err := s.store.GetTrunkRoute(cmp.Or(oldID, trunkID))
 	if err != nil || old == nil {
 		old = &store.TrunkRoute{}
 	}
 	if route.RouteType == "number" {
-		_, err = s.destination(r, "route_target", "Calls go to", old.RouteTarget, nil)
+		_, err = s.destination(r, "route_target", "Calls ring", old.RouteTarget, nil)
 	} else {
 		err = nil
 	}
 	if err == nil {
-		route.NoAnswer, err = s.destination(r, "no_answer", "If nobody answers", old.NoAnswer, nil)
+		route.NoAnswer, err = s.destination(r, "no_answer", "If nobody answers (when open)", old.NoAnswer, nil)
 	}
 	if err == nil {
-		route.Closed, err = s.destination(r, "closed", "When closed", old.Closed, nil)
+		if closed, _ := chosen(r, "closed"); closed == store.ClosedNoAnswer {
+			route.Closed = closed
+		} else {
+			route.Closed, err = s.destination(r, "closed", "When closed", old.Closed, nil)
+		}
 	}
-	if err != nil {
-		s.saved(w, r, err, "")
+	if err == nil {
+		err = s.store.SaveTrunkRoute(route)
+	}
+	if err == nil && oldID != 0 && oldID != trunkID {
+		err = s.store.DeleteTrunkRoute(oldID)
+	}
+	if err == nil && s.log != nil {
+		s.log.Info("trunk rule saved", "trunk", trunkID, "by", s.userName(r))
+	}
+	s.saved(w, r, err, "/trunks")
+}
+
+// handleTrunkRouteDelete removes a trunk's rule: its calls ring every extension again.
+func (s *Server) handleTrunkRouteDelete(w http.ResponseWriter, r *http.Request) {
+	if !requirePOST(w, r) || !s.requireAdmin(w, r) {
 		return
 	}
-	s.saved(w, r, s.store.SaveTrunkRoute(route), "/trunks")
+	trunkID, err := strconv.Atoi(r.FormValue("trunk_id"))
+	if err != nil {
+		s.saved(w, r, errors.New("no such rule"), "")
+		return
+	}
+	err = s.store.DeleteTrunkRoute(trunkID)
+	if err == nil && s.log != nil {
+		s.log.Info("trunk rule deleted", "trunk", trunkID, "by", s.userName(r))
+	}
+	s.saved(w, r, err, "/trunks")
 }
 
 // routeType is how a trunk route to a number is stored; no number is every extension.

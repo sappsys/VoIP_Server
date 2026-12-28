@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with
 an `alpha` or `beta` prerelease suffix.
 
+## [v0.2.5beta] - 2026-12-28
+
+### Added
+
+- Inbound routing has its own panel on the Trunks page: one rule per trunk, each naming its trunk, with Edit (which can move a rule to a trunk without one) and Delete
+- "When closed" (outside opening hours, on holidays, or while set to Closed) can be "No answer": no phone rings and the caller hears ringing for the ring time, then busy tone
+- Trunk registrations carry the User-Agent `Voip-Server`, so they can be told apart in the provider's list of registered devices
+
+### Changed
+
+- Every destination is chosen in two steps: the kind (extension, hunt group, menu, conference, voicemail or another number), then which of the configured ones
+
+### Fixed
+
+- A provider that delivers one call twice, from two servers with two Call-IDs, rang the phones twice and logged two calls. A second copy that arrives from the same trunk, from the same caller to the same number, while the first is still in progress is now refused with 482 Loop Detected
+- Calls to a wrong number, to the caller's own number, rejected as busy, or from a disabled extension were missing from the call log. They are logged with the result "wrong number", "busy" or "not allowed", which the Calls page can filter on
+- Stopping the PBX, or changing or disabling a trunk, left its registration at the provider until it expired, so after a restart calls could arrive twice for up to an hour. The registration is now removed, for this PBX's own contact only
+
 ## [v0.2.4beta] - 2026-12-21
 
 ### Added

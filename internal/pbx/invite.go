@@ -53,6 +53,16 @@ func (s *Server) handleInvite(in *diago.DialogServerSession) {
 		return
 	}
 	s.log.Debug("invite received", "from", c.number, "to", dial, "extension", c.ext, "trusted", c.trusted, "trunk", c.trunk != nil)
+	if c.trunk != nil {
+		dup, done := s.forks.duplicate(forkKey(c.trunk.ID, in), time.Now())
+		if dup {
+			// The provider delivered this call twice; the first copy is already ringing.
+			s.log.Info("duplicate trunk call refused", "from", c.number, "to", dial, "trunk", c.trunk.Name, "call_id", in.ID)
+			_ = in.Respond(sip.StatusLoopDetected, "Loop Detected", nil)
+			return
+		}
+		defer done()
+	}
 	var cl *callLog
 	if c.ext || c.trunk != nil { // strangers are refused and logged by authorize
 		cl = s.startCallLog(in, c.number, dial)
@@ -60,6 +70,7 @@ func (s *Server) handleInvite(in *diago.DialogServerSession) {
 	}
 
 	if e := s.extensions()[c.number]; c.trunk == nil && e != nil && !e.Enabled {
+		s.logFailed(in, c, dial, store.ResultRefused)
 		_ = in.Respond(sip.StatusForbidden, "Extension Disabled", nil)
 		return
 	}
@@ -219,6 +230,7 @@ func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c
 	}
 	if route.Kind == router.KindUnknown {
 		s.log.Debug("wrong number dialed", "from", c.number, "to", dial)
+		s.logFailed(in, c, dial, store.ResultWrongNumber)
 		if p := s.soundPath(s.config().Sounds.WrongNumber); p != "" {
 			s.announce(ctx, in, p)
 		} else {
@@ -227,6 +239,7 @@ func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c
 		return nil
 	}
 	if dial == c.number { // own number: both legs would be the same party
+		s.logFailed(in, c, dial, store.ResultBusy)
 		call.AnswerAndPlayBusy(ctx, in, s.toneProfile(), s.log)
 		return nil
 	}
@@ -243,6 +256,7 @@ func (s *Server) placeCall(ctx context.Context, in *diago.DialogServerSession, c
 	}
 	if _, err := s.calls.TryAcquire(in.ID, c.number, callee, c.name, s.extensions()); err != nil {
 		s.log.Debug("call rejected busy", "from", c.number, "to", dial, "error", err)
+		s.logFailed(in, c, dial, store.ResultBusy)
 		call.AnswerAndPlayBusy(ctx, in, s.toneProfile(), s.log)
 		return nil
 	}
@@ -322,6 +336,13 @@ func (s *Server) inboundTrunk(ctx context.Context, in *diago.DialogServerSession
 		if tt, err := s.store.Timetable(); err != nil {
 			s.log.Warn("opening hours", "error", err)
 		} else if open, why := tt.OpenAt(time.Now()); !open {
+			if route.Closed == store.ClosedNoAnswer {
+				s.log.Info("call outside opening hours", "from", c.number, "trunk", c.trunk.Name, "to", "no answer", "because", why)
+				s.linkLog(in, s.logCall(c.number, target, c.name, "inbound-trunk", c.trunk.Name, c.trunk.Prefix))
+				s.setResult(in, store.ResultUnanswered)
+				_ = s.ringUnanswered(ctx, in)
+				return true
+			}
 			s.log.Info("call outside opening hours", "from", c.number, "trunk", c.trunk.Name, "to", route.Closed, "because", why)
 			target, all, fallback = route.Closed, false, ""
 		}
@@ -332,6 +353,7 @@ func (s *Server) inboundTrunk(ctx context.Context, in *diago.DialogServerSession
 		callee = ""
 	}
 	if _, err := s.calls.TryAcquire(in.ID, "", callee, c.name, s.extensions()); err != nil {
+		s.setResult(in, store.ResultBusy)
 		call.AnswerAndPlayBusy(ctx, in, s.toneProfile(), s.log)
 		return true
 	}
@@ -546,6 +568,17 @@ func (s *Server) linkLog(in *diago.DialogServerSession, id int64) {
 	if v, ok := s.callLogs.Load(in.ID); ok && id != 0 {
 		v.(*callLog).id.Store(id)
 	}
+}
+
+// logFailed writes a call that ends before it is routed anywhere to the call log,
+// so that every call the PBX receives appears there.
+func (s *Server) logFailed(in *diago.DialogServerSession, c caller, dial, result string) {
+	direction, trunkName, prefix := "internal", "", ""
+	if c.trunk != nil {
+		direction, trunkName, prefix = "inbound-trunk", c.trunk.Name, c.trunk.Prefix
+	}
+	s.linkLog(in, s.logCall(c.number, dial, c.name, direction, trunkName, prefix))
+	s.setResult(in, result)
 }
 
 // setResult records how a call is ending, for the call log.

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -978,4 +979,130 @@ func TestREQ_SEC_TransferToBarredNumber(t *testing.T) {
 	}
 	_ = out.Hangup(ctx)
 	noCallsLeft(t, pbx)
+}
+
+// When closed, "No answer" leaves the call unanswered: no phone rings, the caller
+// hears ringing for the ring time and then busy tone, as for do not disturb.
+func TestREQ_PBX_ClosedNoAnswer(t *testing.T) {
+	port := freeUDPPort(t)
+	pbx := startPBX(t, pbxOptions{
+		Extensions: threeExts(), RingSecs: 2, BusySeconds: 1,
+		Configure: func(c *config.Config) {
+			c.Trunks = []config.TrunkConfig{{
+				ID: 1, Name: "Carrier", Prefix: "90", Server: net.JoinHostPort(trunkHost, strconv.Itoa(port)),
+				Username: "acct", Password: "pw", Transport: "udp", Keepalive: "off", Enabled: true,
+			}}
+		},
+		Setup: func(st *store.Store, _ string) {
+			if err := st.SaveTrunkRoute(store.TrunkRoute{TrunkID: 1, RouteType: "extension", RouteTarget: "110", Closed: store.ClosedNoAnswer, NoAnswer: "111"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	})
+	carrier := newHandsetAt(t, trunkHost, port, pbx.Port, "07700900123", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	p := phones(t, pbx, "110", "111")
+	rang110, _ := p[0].ringingOnly()
+	rang111, _ := p[1].ringingOnly()
+	_ = pbx.Store.UpdateOptions(func(o *store.Options) { o.HoursEnabled, o.HoursMode = true, hours.Closed })
+
+	var ringing atomic.Bool
+	start := time.Now()
+	out, err := carrier.invite(ctx, "0201234567", func(r *sip.Response) error {
+		if r.StatusCode == sip.StatusRinging {
+			ringing.Store(true)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("closed: %v", err)
+	}
+	if took := time.Since(start); !ringing.Load() || took < 1500*time.Millisecond {
+		t.Fatalf("caller heard ringing: %v, for %v; want the ring time", ringing.Load(), took)
+	}
+	mustEnd(t, out, 5*time.Second, "busy tone after ringing")
+	noCallsLeft(t, pbx)
+	select {
+	case <-rang110:
+		t.Fatal("110 rang although closed")
+	case <-rang111:
+		t.Fatal("the no-answer destination rang although No answer was chosen")
+	default:
+	}
+	if !waitFor(5*time.Second, func() bool {
+		log, _ := pbx.Store.ListCallLog(10)
+		return len(log) == 1 && log[0].Result == store.ResultUnanswered && log[0].Seconds == 0
+	}) {
+		log, _ := pbx.Store.ListCallLog(10)
+		t.Fatalf("call log = %+v", log)
+	}
+}
+
+// When closed, the call goes to the closed destination, and if that does not answer
+// its own no-answer setting applies: a hunt group's, or an extension's forwarding.
+// The trunk rule's "If nobody answers" is only for when open.
+func TestREQ_PBX_ClosedDestinationUsesItsOwnNoAnswer(t *testing.T) {
+	port := freeUDPPort(t)
+	pbx := startPBX(t, pbxOptions{
+		Extensions: threeExts(), RingSecs: 2, BusySeconds: 1,
+		Hunts: []huntSpec{{Number: "500", Strategy: "simultaneous", RingSecs: 2, Members: []string{"112"}}},
+		ExtSetup: func(ext string, e *config.Extension) {
+			if ext == "112" {
+				e.ForwardNoAnswer, e.RingSeconds = "110", 2
+			}
+		},
+		Configure: func(c *config.Config) {
+			c.Trunks = []config.TrunkConfig{{
+				ID: 1, Name: "Carrier", Prefix: "90", Server: net.JoinHostPort(trunkHost, strconv.Itoa(port)),
+				Username: "acct", Password: "pw", Transport: "udp", Keepalive: "off", Enabled: true,
+			}}
+		},
+		Setup: func(st *store.Store, _ string) {
+			if err := st.SaveTrunkRoute(store.TrunkRoute{TrunkID: 1, RouteType: "extension", RouteTarget: "110", NoAnswer: "111", Closed: "500"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	})
+	g, err := pbx.Store.GetHuntGroupByNumber("500")
+	if err != nil || g == nil {
+		t.Fatalf("group: %v", err)
+	}
+	if err := pbx.Store.SetHuntNoAnswer(g.ID, "110"); err != nil {
+		t.Fatal(err)
+	}
+	carrier := newHandsetAt(t, trunkHost, port, pbx.Port, "07700900123", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	defer cancel()
+	p := phones(t, pbx, "110", "111", "112")
+	took := p[0].answering()
+	rang111, _ := p[1].ringingOnly()
+	rang112, _ := p[2].ringingOnly()
+	_ = pbx.Store.UpdateOptions(func(o *store.Options) { o.HoursEnabled, o.HoursMode = true, hours.Closed })
+	call := func(who string) {
+		t.Helper()
+		out, err := carrier.invite(ctx, "0201234567", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", who, err)
+		}
+		select {
+		case <-rang112:
+		default:
+			t.Fatalf("%s: the closed destination did not ring first", who)
+		}
+		awaitLeg(t, took, who)
+		_ = out.Hangup(ctx)
+		noCallsLeft(t, pbx)
+		select {
+		case <-rang111:
+			t.Fatalf("%s: the trunk's If nobody answers rang while closed", who)
+		default:
+		}
+	}
+	call("110 (the hunt group's own no-answer)")
+
+	if err := pbx.Store.SaveTrunkRoute(store.TrunkRoute{TrunkID: 1, RouteType: "extension", RouteTarget: "110", NoAnswer: "111", Closed: "112"}); err != nil {
+		t.Fatal(err)
+	}
+	call("110 (forwarding of 112 on no answer)")
 }

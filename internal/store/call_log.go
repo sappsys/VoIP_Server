@@ -21,11 +21,13 @@ type CallLogEntry struct {
 
 // Results of a call.
 const (
-	ResultAnswered   = "answered"
-	ResultUnanswered = "not answered"
-	ResultVoicemail  = "voicemail"
-	ResultBlocked    = "blocked"
-	ResultRefused    = "not allowed"
+	ResultAnswered    = "answered"
+	ResultUnanswered  = "not answered"
+	ResultVoicemail   = "voicemail"
+	ResultBlocked     = "blocked"
+	ResultRefused     = "not allowed"
+	ResultWrongNumber = "wrong number"
+	ResultBusy        = "busy"
 )
 
 // ExtensionHistory holds per-extension redial/return state.

@@ -19,11 +19,6 @@ import (
 
 func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
-	routes, _ := s.store.ListTrunkRoutes()
-	routeMap := map[int]store.TrunkRoute{}
-	for _, rt := range routes {
-		routeMap[rt.TrunkID] = rt
-	}
 	admin := s.isAdmin(r)
 	var editing *config.TrunkConfig
 	if id, err := strconv.Atoi(r.URL.Query().Get("edit")); err == nil {
@@ -32,17 +27,8 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	numbers := s.destinations()
 	var rows string
-	cols := 12
 	for _, t := range cfg.Trunks {
-		rt := routeMap[t.ID]
-		if rt.RouteType == "" {
-			rt.RouteType = "all"
-		}
-		if rt.RouteType == "all" {
-			rt.RouteTarget = ""
-		}
 		actions := ""
 		if admin {
 			actions = "<td></td>" // config.toml trunks are changed in the file
@@ -53,32 +39,137 @@ func (s *Server) handleTrunks(w http.ResponseWriter, r *http.Request) {
 				deleteForm("/trunks/delete", "id", strconv.Itoa(t.ID)),
 			) + "</td>"
 		}
-		rows += fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="cell-detail">%s</td>%s</tr>`,
+		rows += fmt.Sprintf(`<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="cell-detail">%s</td>%s</tr>`,
 			t.ID, html.EscapeString(t.Name), html.EscapeString(t.Prefix), html.EscapeString(t.Server),
 			html.EscapeString(strings.ToUpper(t.Transport)), yesNo(t.Registers()), html.EscapeString(keepaliveLabel(t)), yesNo(t.Enabled),
-			html.EscapeString(rt.RouteType), html.EscapeString(rt.RouteTarget), html.EscapeString(t.SourceLabel()), actions)
-		if admin {
-			rows += fmt.Sprintf(`<tr class="subform-row"><td colspan="%d"><form class="inline-form-row" method="post" action="/trunks/route">
-<input type="hidden" name="trunk_id" value="%d">
-<label>Calls ring%s</label>
-<label>If nobody answers%s</label><label>When closed%s</label>
-<button type="submit" class="btn-secondary btn-sm">Save route</button></form></td></tr>`,
-				cols, t.ID, numbers.choose("route_target", rt.RouteTarget, "All extensions", ""),
-				numbers.choose("no_answer", rt.NoAnswer, "Busy tone", ""), numbers.choose("closed", rt.Closed, "Same as when open", ""))
-		}
+			html.EscapeString(t.SourceLabel()), actions)
 	}
 	table := emptyState("No trunks yet.")
 	if rows != "" {
-		headers := th("ID", "Name", "Prefix", "Server", "Transport", "Registers", "Keepalive", "Enabled", "Inbound route", "Target", "Defined in")
+		headers := th("ID", "Name", "Prefix", "Server", "Transport", "Registers", "Keepalive", "Enabled", "Defined in")
 		if admin {
 			headers += th("Actions")
 		}
 		table = dataTable(headers, rows)
 	}
-	content := pageHeader("Trunks", "Trunks added here are stored in the trunks directory; trunks in <code>config.toml</code> are shown but changed only there. Set each trunk's inbound routing below it.") +
+	content := pageHeader("Trunks", "Trunks added here are stored in the trunks directory; trunks in <code>config.toml</code> are shown but changed only there. Where each trunk's calls go is set under Inbound routing.") +
 		panel("Trunks", table) +
+		s.routingPanel(r, cfg, admin) +
 		adminOnly(admin, trunkForm(cfg, editing)+s.emergencyPanel(cfg))
 	s.render(w, r, content)
+}
+
+// routingAnchor is where the form of the routing panel is.
+const routingAnchor = "routing-form"
+
+// Choices of a rule that are not numbers.
+const (
+	routeAllLabel      = "All extensions"
+	noAnswerBusyLabel  = "Busy tone"
+	closedAsOpenLabel  = "Same as when open"
+	closedNoAnswerText = "No answer"
+)
+
+// routingPanel lists the inbound routing rules, one per trunk, and the form that adds
+// or changes one. A trunk without a rule rings every extension.
+func (s *Server) routingPanel(r *http.Request, cfg *config.Config, admin bool) string {
+	routes, _ := s.store.ListTrunkRoutes()
+	ruleOf := map[int]store.TrunkRoute{}
+	for _, rt := range routes {
+		ruleOf[rt.TrunkID] = rt
+	}
+	numbers := s.destinations()
+	show := func(number, def string) string {
+		switch number {
+		case "":
+			return def
+		case store.ClosedNoAnswer:
+			return closedNoAnswerText
+		}
+		return numbers.label(number)
+	}
+	var rows string
+	for _, t := range cfg.Trunks {
+		rt, ok := ruleOf[t.ID]
+		if !ok {
+			continue
+		}
+		target := rt.RouteTarget
+		if rt.RouteType == "all" {
+			target = ""
+		}
+		actions := ""
+		if admin {
+			actions = "<td>" + rowActions(
+				fmt.Sprintf(`<a class="btn-secondary btn-sm" href="/trunks?rule=%d#%s">Edit</a>`, t.ID, routingAnchor),
+				deleteForm("/trunks/route/delete", "trunk_id", strconv.Itoa(t.ID)),
+			) + "</td>"
+		}
+		rows += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>%s</tr>`,
+			html.EscapeString(ruleTrunkLabel(t)), html.EscapeString(show(target, routeAllLabel)),
+			html.EscapeString(show(rt.NoAnswer, noAnswerBusyLabel)), html.EscapeString(show(rt.Closed, closedAsOpenLabel)), actions)
+	}
+	table := emptyState("No rules yet: every trunk rings all extensions, with busy tone if nobody answers.")
+	if rows != "" {
+		headers := th("Trunk", "Calls ring", "If nobody answers (when open)", "When closed")
+		if admin {
+			headers += th("Actions")
+		}
+		table = dataTable(headers, rows) + `<p class="cell-detail">A trunk without a rule rings all extensions, with busy tone if nobody answers.</p>`
+	}
+	if !admin || len(cfg.Trunks) == 0 {
+		return panel("Inbound routing", table)
+	}
+
+	// The form: a trunk that has no rule yet, or the one being changed.
+	var editing *store.TrunkRoute
+	if id, err := strconv.Atoi(r.URL.Query().Get("rule")); err == nil {
+		if rt, ok := ruleOf[id]; ok {
+			editing = &rt
+		}
+	}
+	rule := store.TrunkRoute{}
+	if editing != nil {
+		rule = *editing
+		if rule.RouteType == "all" {
+			rule.RouteTarget = ""
+		}
+	}
+	var trunks string
+	for _, t := range cfg.Trunks {
+		if _, taken := ruleOf[t.ID]; taken && (editing == nil || t.ID != editing.TrunkID) {
+			continue
+		}
+		trunks += fmt.Sprintf(`<option value="%d"%s>%s</option>`, t.ID, selectedAttr(editing != nil && t.ID == editing.TrunkID), html.EscapeString(ruleTrunkLabel(t)))
+	}
+	title := "Add rule"
+	if editing != nil {
+		title = "Edit rule"
+	}
+	var form string
+	if trunks == "" {
+		form = `<p class="cell-detail">Every trunk has a rule: change one with its Edit button.</p>`
+	} else {
+		hidden := ""
+		if editing != nil {
+			hidden = hiddenField("old_trunk_id", strconv.Itoa(editing.TrunkID))
+		}
+		form = formPost("/trunks/route", hidden+
+			field("Trunk", `<select name="trunk_id" required>`+trunks+`</select>`)+
+			numbers.field("Calls ring", "route_target", rule.RouteTarget, routeAllLabel, "")+
+			numbers.field("If nobody answers (when open)", "no_answer", rule.NoAnswer, noAnswerBusyLabel, "")+
+			numbers.field("When closed", "closed", rule.Closed, closedAsOpenLabel, "", [2]string{store.ClosedNoAnswer, closedNoAnswerText})+
+			editFormActions(editing != nil, "/trunks#"+routingAnchor, fmt.Sprintf(`<button type="submit">%s</button>`, map[bool]string{false: "Add rule", true: "Save rule"}[editing != nil])))
+	}
+	return panel("Inbound routing", table+`<div id="`+routingAnchor+`">`+formHeading(title, "")+form+`</div>`)
+}
+
+func ruleTrunkLabel(t config.TrunkConfig) string {
+	label := t.Name + " (" + t.Prefix + ")"
+	if !t.Enabled {
+		label += " – disabled"
+	}
+	return label
 }
 
 // emergencyPanel chooses the trunk that emergency calls try first.

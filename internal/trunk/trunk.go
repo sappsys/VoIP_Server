@@ -33,6 +33,17 @@ type Handler struct {
 
 	statusMu sync.Mutex
 	states   map[int]*trunkState // trunk ID -> last keepalive result
+
+	regMu   sync.Mutex
+	regs    map[int]*activeRegister // trunk ID -> registration being kept up
+	leaving bool                    // the PBX is stopping: register no more
+}
+
+// activeRegister is a trunk registration being refreshed. stop ends it; done is
+// closed once the provider has been told to forget it.
+type activeRegister struct {
+	stop func()
+	done chan struct{}
 }
 
 type resolved struct {

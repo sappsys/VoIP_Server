@@ -20,7 +20,8 @@ const callsPerPage = 50
 var (
 	callDirections = [][2]string{{"", "All"}, {"internal", "Internal"}, {"inbound-trunk", "Inbound trunk"}, {"outbound-trunk", "Outbound trunk"}, {"transfer", "Transfer"}}
 	callResults    = [][2]string{{"", "All"}, {store.ResultAnswered, "Answered"}, {store.ResultUnanswered, "Not answered"},
-		{store.ResultVoicemail, "Voicemail"}, {store.ResultBlocked, "Blocked"}, {store.ResultRefused, "Not allowed"}}
+		{store.ResultVoicemail, "Voicemail"}, {store.ResultBlocked, "Blocked"}, {store.ResultRefused, "Not allowed"},
+		{store.ResultBusy, "Busy"}, {store.ResultWrongNumber, "Wrong number"}}
 )
 
 // callFilter reads the search from the address. Days are those of the server; the last

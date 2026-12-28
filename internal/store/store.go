@@ -85,8 +85,13 @@ type TrunkRoute struct {
 	RouteType   string // all, extension, group, or number (anything that can be dialled)
 	RouteTarget string
 	NoAnswer    string // number that gets calls nobody answers, or empty
-	Closed      string // number that gets calls outside opening hours, or empty
+	Closed      string // number that gets calls outside opening hours, ClosedNoAnswer, or empty
 }
+
+// ClosedNoAnswer as a trunk route's Closed leaves calls outside opening hours
+// unanswered: no phone rings; the caller hears ringing for the ring timeout, then
+// busy tone, as for an extension on do not disturb.
+const ClosedNoAnswer = "no-answer"
 
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
@@ -831,6 +836,14 @@ func (s *Store) GetTrunkRoute(trunkID int) (*TrunkRoute, error) {
 		return nil, err
 	}
 	return &t, nil
+}
+
+// HasTrunkRoute reports whether a trunk has a rule of its own; GetTrunkRoute gives
+// the default for one that has not.
+func (s *Store) HasTrunkRoute(trunkID int) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM trunk_routes WHERE trunk_id=?`, trunkID).Scan(&n)
+	return n > 0, err
 }
 
 func (s *Store) ListTrunkRoutes() ([]TrunkRoute, error) {

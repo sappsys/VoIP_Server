@@ -329,3 +329,14 @@ func getResponse(ctx context.Context, tx sip.ClientTransaction) (*sip.Response, 
 		return nil, ctx.Err()
 	}
 }
+
+// UnregisterContact removes this registration's own contact from the registrar.
+// Unlike Unregister it leaves other devices registered to the same account alone.
+// VoIP_Server patch.
+func (t *RegisterTransaction) UnregisterContact(ctx context.Context) error {
+	req := t.Origin
+	expires := sip.ExpiresHeader(0)
+	req.RemoveHeader("Expires")
+	req.AppendHeader(&expires)
+	return t.doRequest(ctx, req)
+}
