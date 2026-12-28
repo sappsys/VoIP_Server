@@ -4,149 +4,55 @@ import (
 	"fmt"
 	"html"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/sappsys/VoIP_Server/internal/pbx"
-	"github.com/sappsys/VoIP_Server/internal/store"
-	"github.com/sappsys/VoIP_Server/internal/version"
 )
 
+// handleStatus sends the old Status page to the Dashboard, which shows what it did.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	filter := r.URL.Query().Get("filter")
-	s.renderWithHead(w, r, s.statusPageHTML(filter, s.refreshSeconds(r), s.isAdmin(r)), statusScript)
+	http.Redirect(w, r, "/", http.StatusFound)
 }
 
-func (s *Server) handleStatusFragment(w http.ResponseWriter, r *http.Request) {
-	filter := r.URL.Query().Get("filter")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(s.statusLiveHTML(s.statusReport(), s.filteredCallLog(filter), filter, s.isAdmin(r))))
-}
-
-func (s *Server) statusPageHTML(filter string, every int, admin bool) string {
-	report := s.statusReport()
-	var b strings.Builder
-	b.WriteString(pageHeader("Status",
-		fmt.Sprintf("Version <strong>%s</strong> · live view, %s",
-			html.EscapeString(version.Version), refreshText(every))))
-	src := "/status/fragment?filter=" + url.QueryEscape(filter)
-	b.WriteString(liveSection(src, every, s.statusLiveHTML(report, s.filteredCallLog(filter), filter, admin)))
-	return b.String()
-}
-
-func (s *Server) filteredCallLog(filter string) []store.CallLogEntry {
-	log, _ := s.store.ListCallLog(100)
-	if filter == "" {
-		return log
-	}
-	var out []store.CallLogEntry
-	for _, e := range log {
-		if e.Direction == filter {
-			out = append(out, e)
+// activeCallsPanel lists the calls in progress: connected, on hold, parked or still
+// connecting, with how long each has lasted, and the park slots in use.
+func activeCallsPanel(report pbx.StatusReport, now time.Time) string {
+	var rows strings.Builder
+	for _, c := range report.BridgedCalls {
+		state := "connected"
+		switch {
+		case c.Parked:
+			state = "parked"
+		case c.HoldActive:
+			state = "on hold"
+		case c.TransferReady:
+			state = "transfer ready"
 		}
-	}
-	return out
-}
-
-func (s *Server) statusLiveHTML(report pbx.StatusReport, log []store.CallLogEntry, filter string, admin bool) string {
-	hist, _ := s.store.ListExtensionHistory()
-
-	var b strings.Builder
-	now := time.Now()
-	b.WriteString(fmt.Sprintf(`<p class="status-meta">Updated %s · extensions %d/%d registered · trunks %d/%d connected · %d active calls</p>`,
-		now.Format("15:04:05"), report.RegisteredCount, len(report.Extensions),
-		report.TrunksConnected(), len(report.Trunks), report.ActiveCallCount))
-
-	b.WriteString(panel("Trunks", trunkStatusTable(report, now)))
-	b.WriteString(panel("Extensions", extensionLinesTable(report, now)))
-
-	var callBody strings.Builder
-	if len(report.BridgedCalls) == 0 && len(report.Connecting) == 0 {
-		callBody.WriteString(emptyState("No active calls."))
-	} else {
-		var rows strings.Builder
-		for _, c := range report.BridgedCalls {
-			state := "bridged"
-			if c.Parked {
-				state = "parked"
-			} else if c.TransferReady {
-				state = "transfer ready"
-			}
-			trunkName := c.Trunk
-			if trunkName == "" {
-				trunkName = "—"
-			}
-			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
-				html.EscapeString(c.CallerExt), html.EscapeString(c.CalleeExt), html.EscapeString(trunkName), state))
+		trunkName, dur := c.Trunk, "—"
+		if trunkName == "" {
+			trunkName = "—"
 		}
-		for _, sess := range report.Connecting {
-			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>—</td><td>connecting</td></tr>`,
-				html.EscapeString(sess.Caller), html.EscapeString(sess.Callee)))
+		if !c.Since.IsZero() {
+			dur = shortDuration(now.Sub(c.Since))
 		}
-		callBody.WriteString(dataTable(th("Caller", "Callee", "Trunk", "State"), rows.String()))
+		fmt.Fprintf(&rows, `<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(c.CallerExt), html.EscapeString(c.CalleeExt), html.EscapeString(trunkName), state, dur)
 	}
-	b.WriteString(panel("Active calls", callBody.String()))
-	trunkLog, _ := s.store.ListCallLog(200) // not narrowed by the filter below
-	b.WriteString(trunkCallsPanel(report, trunkLog, now))
-
+	for _, sess := range report.Connecting {
+		fmt.Fprintf(&rows, `<tr><td>%s</td><td>%s</td><td>—</td><td>connecting</td><td>—</td></tr>`,
+			html.EscapeString(sess.Caller), html.EscapeString(sess.Callee))
+	}
+	body := emptyState("No active calls.")
+	if rows.Len() > 0 {
+		body = dataTable(th("Caller", "Callee", "Trunk", "State", "Duration"), rows.String())
+	}
 	if len(report.ParkedSlots) > 0 {
-		var slots strings.Builder
-		for i, slot := range report.ParkedSlots {
-			if i > 0 {
-				slots.WriteString(", ")
-			}
-			slots.WriteString(html.EscapeString(slot))
+		var slots []string
+		for _, slot := range report.ParkedSlots {
+			slots = append(slots, html.EscapeString(slot))
 		}
-		b.WriteString(panel("Parked", `<p>`+slots.String()+`</p>`))
+		body += `<p class="status-meta">Parked in ` + strings.Join(slots, ", ") + `</p>`
 	}
-
-	var histBody strings.Builder
-	if len(hist) == 0 {
-		histBody.WriteString(emptyState("No extension history yet."))
-	} else {
-		var rows strings.Builder
-		for _, h := range hist {
-			rows.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td></tr>`,
-				html.EscapeString(h.Extension), html.EscapeString(h.LastDialed), html.EscapeString(h.LastCaller)))
-		}
-		histBody.WriteString(dataTable(th("Extension", "Last dialed", "Last caller"), rows.String()))
-	}
-	b.WriteString(panel("Extension call history", histBody.String()))
-
-	var logBody strings.Builder
-	logBody.WriteString(`<div class="filter-bar">Filter: ` + statusFilterLinks(filter) + `</div>`)
-	if len(log) == 0 {
-		logBody.WriteString(emptyState("No matching call records."))
-	} else {
-		back := "/status"
-		if filter != "" {
-			back += "?filter=" + url.QueryEscape(filter)
-		}
-		logBody.WriteString(s.callTable(log, admin, back))
-	}
-	b.WriteString(panel("Call audit log", logBody.String()))
-	return b.String()
-}
-
-func statusFilterLinks(active string) string {
-	filters := []struct{ label, value string }{
-		{"All", ""},
-		{"Internal", "internal"},
-		{"Inbound trunk", "inbound-trunk"},
-		{"Outbound trunk", "outbound-trunk"},
-	}
-	var parts []string
-	for _, f := range filters {
-		label := f.label
-		if f.value == active || (active == "" && f.value == "") {
-			label = "<strong>" + label + "</strong>"
-		} else if f.value == "" {
-			label = fmt.Sprintf(`<a href="/status">%s</a>`, label)
-		} else {
-			label = fmt.Sprintf(`<a href="/status?filter=%s">%s</a>`, f.value, label)
-		}
-		parts = append(parts, label)
-	}
-	return strings.Join(parts, " · ")
+	return panel("Active calls", body)
 }

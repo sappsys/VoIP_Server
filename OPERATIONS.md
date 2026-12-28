@@ -159,12 +159,14 @@ URL: `http://<server>:7030` (default `admin` / `admin`).
 
 | Page | Purpose |
 |------|---------|
-| Dashboard | Extensions and trunks configured/registered, one line per trunk and per extension (live) |
+| Dashboard | Extensions and trunks configured/registered, active calls, one line per trunk and per extension (live) |
 | Extensions | Create/edit extension TOML files |
 | Hunt / Conferences / Paging | SQLite-managed features |
 | Trunks | Add/edit/delete trunks (files in `trunks/`), inbound routing rules per trunk, emergency trunk; `config.toml` trunks are read-only here |
-| Calls | Search the call log, export it as CSV, block callers, recordings |
+| Calls | Search the call log, export it as CSV, block callers |
 | Voicemail | Messages and greetings |
+| Recordings | Recorded calls: play, download, delete (administrators) |
+| Backup/Update | Download or restore a backup; check for and install a newer release (administrators) |
 | Menus | "Press 1 for…" menus on 700–799 |
 | Hours | Opening hours and holidays |
 | Security | Blocked callers, withheld numbers, login protection |
@@ -177,6 +179,14 @@ Change the default passwords before production.
 - `[[web.users]]` creates web users. A password changed in the web UI stays until you change that user’s entry in `config.toml`.
 - The last admin cannot be deleted.
 - `extensions/example.toml` is a template and never becomes an extension.
+
+### Updates
+
+The PBX asks GitHub for the latest release a minute after it starts and then once a day. When a newer one is published, the Dashboard says so, and **Backup/Update → Update** offers to install it (administrators only); **Check now** asks straight away.
+
+Installing downloads the program for this system from the release, checks it against the release's `SHA256SUMS`, and runs it once with `-version` to see that it starts and is the release it claims to be. Only then does it replace the running program; the old one is kept next to it as `voip-server.previous`. The PBX then ends any calls, removes its trunk registrations, stops, and starts the new program in the same process, so the service does not need restarting. On Windows it exits instead, for the service manager to start it again.
+
+To go back, stop the service, rename `voip-server.previous` to `voip-server`, and start it. The service user needs write access to the program's folder; the systemd unit from `deploy/` gives it `/opt/voip-server`. The checksums come from the same release as the program: they catch a damaged download, not a release published by someone else.
 
 ### Where trunk calls go
 
@@ -277,7 +287,7 @@ SQLite path: `data/pbx.db` (default). Call history table: `extension_call_histor
 
 ### Backup and restore
 
-**Web UI (admin):** **Backup** in the nav bar — download a `.tar.gz` archive or upload one to restore.
+**Web UI (admin):** **Backup/Update** in the nav bar — download a `.tar.gz` archive or upload one to restore.
 
 The archive includes:
 

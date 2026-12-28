@@ -24,9 +24,9 @@ const layout = `<!DOCTYPE html>
   </div>
   <nav class="topbar-nav" aria-label="Main">
     <a href="/">Dashboard</a>
-    <a href="/status">Status</a>
     <a href="/calls">Calls</a>
     <a href="/voicemail">Voicemail</a>
+    {{RECORDINGS_NAV}}
     <a href="/extensions">Extensions</a>
     <a href="/hunt">Hunt</a>
     <a href="/menus">Menus</a>

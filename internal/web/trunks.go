@@ -416,7 +416,7 @@ func (s *Server) handleTrunkDelete(w http.ResponseWriter, r *http.Request) {
 	s.saved(w, r, nil, "/trunks")
 }
 
-// --- status tables shared by the dashboard and the status page ---
+// --- status tables of the dashboard ---
 
 func trunkStateBadge(st trunk.Status) string {
 	switch st.State {
@@ -529,60 +529,6 @@ func extensionLinesTable(report pbx.StatusReport, now time.Time) string {
 			e.ActiveCalls, html.EscapeString(with)))
 	}
 	return dataTable(th("Ext", "Name", "State", "Line (contact)", "Transport", "From", "Device", "Registered", "Expires", "Calls", "In call with"), rows.String())
-}
-
-// trunkCallsPanel lists calls over trunks now, then the latest ones logged.
-func trunkCallsPanel(report pbx.StatusReport, log []store.CallLogEntry, now time.Time) string {
-	var b strings.Builder
-	var active strings.Builder
-	for _, c := range report.BridgedCalls {
-		if c.Trunk == "" {
-			continue
-		}
-		state := "connected"
-		switch {
-		case c.Parked:
-			state = "parked"
-		case c.HoldActive:
-			state = "on hold"
-		}
-		dur := "—"
-		if !c.Since.IsZero() {
-			dur = shortDuration(now.Sub(c.Since))
-		}
-		active.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
-			html.EscapeString(c.Trunk), html.EscapeString(c.CallerExt), html.EscapeString(c.CalleeExt), state, dur))
-	}
-	b.WriteString(`<h3>Now</h3>`)
-	if active.Len() == 0 {
-		b.WriteString(emptyState("No calls over trunks right now."))
-	} else {
-		b.WriteString(dataTable(th("Trunk", "Caller", "Callee", "State", "Duration"), active.String()))
-	}
-	var recent strings.Builder
-	n := 0
-	for _, e := range log {
-		if e.Direction != "inbound-trunk" && e.Direction != "outbound-trunk" {
-			continue
-		}
-		if n++; n > 20 {
-			break
-		}
-		name := e.TrunkName
-		if name == "" {
-			name = e.TrunkPrefix
-		}
-		recent.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
-			html.EscapeString(e.StartedAt.Local().Format("2006-01-02 15:04:05")), html.EscapeString(name),
-			html.EscapeString(strings.TrimSuffix(e.Direction, "-trunk")), html.EscapeString(e.Caller), html.EscapeString(e.Callee)))
-	}
-	b.WriteString(`<h3>Recent</h3>`)
-	if recent.Len() == 0 {
-		b.WriteString(emptyState("No trunk calls logged yet."))
-	} else {
-		b.WriteString(dataTable(th("Time", "Trunk", "Direction", "Caller", "Callee"), recent.String()))
-	}
-	return panel("Trunk calls", b.String())
 }
 
 // trunksDir is where trunk files are written: the directory the loaded

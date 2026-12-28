@@ -1,6 +1,6 @@
 # VoIP PBX Server
 
-**Version: v0.2.5beta** — see [CHANGELOG.md](CHANGELOG.md) for release history.
+**Version: v1.0.0** — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Go SIP PBX using [sipgo](https://github.com/emiago/sipgo) and [diago](https://github.com/emiago/diago).
 
@@ -29,8 +29,9 @@ Repository: [sappsys/VoIP_Server](https://github.com/sappsys/VoIP_Server)
 - Login protection, blocked callers, and limits on outside calls per extension
 - Searchable call log with CSV export; alerts when a trunk goes down
 - Remote phonebook (Yealink/Grandstream XML) — web UI to manage, served at `/phonebook/directory.xml`
-- **Dashboard** — extensions and trunks configured/registered, one line per trunk (state, last check) and per extension (registered line: contact, transport, device, expiry); refreshes itself
-- **Status page** — the same trunk and extension lines, active calls, calls over trunks (now and recent), call audit log (internal + trunk in/out), refreshes itself
+- **Dashboard** — extensions and trunks configured/registered, active calls (state, trunk, duration, park slots), one line per trunk (state, last check) and per extension (registered line: contact, transport, device, expiry); refreshes itself
+- **Recordings** — recorded calls to play, download or delete (administrators)
+- **Updates** — the PBX checks GitHub for a newer release a minute after it starts and then daily, shows it on the Dashboard, and installs it from **Backup/Update** with a restart (administrators)
 - Web admin (default login `admin` / `admin`)
 
 See [OPERATIONS.md](OPERATIONS.md) for star codes, Yealink setup, and troubleshooting.
@@ -160,7 +161,7 @@ next to `config.toml`; the files hold the provider password and are not world-re
 also be written in `config.toml` as `[[trunks]]`; those are shown on the page but changed only in the
 file. Inbound routing for every trunk: web UI → Trunks page → SQLite.
 
-The dashboard and the status page show each trunk's state: `registered` (registration accepted by the
+The dashboard shows each trunk's state: `registered` (registration accepted by the
 provider), `reachable` (not registering; provider answers the keepalive), `unreachable` / `register failed`,
 `checking`, `not monitored` (neither registering nor keepalive) or `disabled`. "Trunks connected" counts the registered and
 reachable ones.
@@ -198,16 +199,15 @@ Two phones with the same codec are connected without transcoding; different code
 
 By default the system picks the RTP ports. Set `rtp_port_start` and `rtp_port_end` under `[media]` to open a fixed range on a firewall; an audio call uses 4 ports, a video call 8. Changes need a restart.
 
-## Status page
+## Dashboard
 
-Open **Status** in the web admin (or `/status`). The page shows:
+The **Dashboard** (the first page of the web admin) shows:
 
-- Which extensions are registered and who they are in a call with
-- Active and connecting calls, plus parked slots
-- Per-extension last-dialed / last-caller history
-- Call audit log with filters for internal, inbound trunk, and outbound trunk calls
+- Totals of extensions and trunks, configured and registered or connected
+- Active calls: caller, callee, trunk, state (connected, on hold, transfer ready, parked or connecting) and how long, plus the park slots in use
+- One line per trunk and one per extension, with its registration
 
-Live sections of the Dashboard and Status pages refresh every 5 seconds. Each user can change this on the **Settings** page, from every second to every minute, or switch it off. The current release version is shown in the nav bar and on the status page.
+Its live sections refresh every 5 seconds. Each user can change this on the **Settings** page, from every second to every minute, or switch it off. The call history, with search and CSV export, is on the **Calls** page; recorded calls are on the **Recordings** page. The current release version is shown in the nav bar and on the dashboard. The old `/status` address leads to the dashboard.
 
 ## Remote phonebook
 

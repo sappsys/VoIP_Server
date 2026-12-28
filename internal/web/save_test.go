@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/sappsys/VoIP_Server/internal/config"
-	"github.com/sappsys/VoIP_Server/internal/pbx"
 )
 
 func post(t *testing.T, s *Server, cookie *http.Cookie, path string, form url.Values) *httptest.ResponseRecorder {
@@ -138,18 +137,5 @@ func TestPublishedSecretIsNotUsed(t *testing.T) {
 	}
 	if got := sessionSecret("own", nil); got != "own" {
 		t.Errorf("secret %q", got)
-	}
-}
-
-func TestStatusFilterSurvivesRefresh(t *testing.T) {
-	s, _, _ := testWebServer(t)
-	srv, err := pbx.New(&config.Config{Server: config.ServerConfig{BindHost: "127.0.0.1", BindPort: 5099, Transport: "udp"}}, t.TempDir(), s.extDir, nil, s.store, nil)
-	if err != nil {
-		t.Skip("no PBX without sockets:", err)
-	}
-	defer srv.Close()
-	s.pbx = srv
-	if html := s.statusPageHTML(`a"b&c`, 5, false); !strings.Contains(html, `data-src="/status/fragment?filter=a%22b%26c"`) {
-		t.Errorf("fragment address is broken:\n%.600s", html)
 	}
 }

@@ -201,22 +201,17 @@ func TestTrunkAndExtensionStatusTables(t *testing.T) {
 	if strings.Contains(exts, "<b>9</b>") {
 		t.Error("user agent must be escaped")
 	}
-	log := []store.CallLogEntry{
-		{StartedAt: now, Caller: "0123", Callee: "110", Direction: "inbound-trunk", TrunkName: "Provider"},
-		{StartedAt: now, Caller: "110", Callee: "111", Direction: "internal"},
-	}
-	calls := trunkCallsPanel(report, log, now)
-	for _, want := range []string{"90123", "2m", "inbound", "0123"} {
+	report.BridgedCalls = append(report.BridgedCalls, call.CallSnapshot{CallerExt: "111", CalleeExt: "112", HoldActive: true, Since: now.Add(-5 * time.Second)})
+	report.ParkedSlots = []string{"701"}
+	calls := activeCallsPanel(report, now)
+	for _, want := range []string{"<td>110</td><td>90123</td><td>Provider</td><td>connected</td><td>2m", "<td>111</td><td>112</td><td>—</td><td>on hold</td>", "Parked in 701"} {
 		if !strings.Contains(calls, want) {
-			t.Errorf("trunk calls lack %q", want)
+			t.Errorf("active calls lack %q:\n%s", want, calls)
 		}
-	}
-	if strings.Contains(calls, ">111<") {
-		t.Error("internal calls must not be listed as trunk calls")
 	}
 }
 
-func TestDashboardAndStatusShowTrunkTotals(t *testing.T) {
+func TestDashboardShowsTrunkTotals(t *testing.T) {
 	s, _, _ := testWebServer(t)
 	cookie := loginAs(t, s, "admin")
 	if rr := post(t, s, cookie, "/trunks/save", trunkFormValues("Provider", "90")); rr.Code != http.StatusSeeOther {
@@ -230,11 +225,35 @@ func TestDashboardAndStatusShowTrunkTotals(t *testing.T) {
 			}
 		}
 	}
-	page := get(t, s, cookie, "/status")
-	for _, want := range []string{"Trunk calls", "trunks 0/0 connected"} {
-		if !strings.Contains(page, want) {
-			t.Errorf("status page lacks %q", want)
+	if page := get(t, s, cookie, "/"); !strings.Contains(page, "<h2>Active calls</h2>") {
+		t.Error("the dashboard lacks the active calls")
+	}
+}
+
+// The Status page is gone: its address leads to the Dashboard, and Recordings is in
+// the menu, between Voicemail and Extensions, for those who may open it.
+func TestNavHasRecordingsNotStatus(t *testing.T) {
+	s, _, _ := testWebServer(t)
+	admin, viewer := loginAs(t, s, "admin"), loginAs(t, s, "viewer")
+	for _, path := range []string{"/status", "/status/fragment"} {
+		if code, _ := getStatus(t, s, admin, path); code != http.StatusFound {
+			t.Errorf("%s: %d, want a redirect", path, code)
 		}
+	}
+	page := get(t, s, admin, "/calls/recordings")
+	if strings.Contains(page, `href="/status"`) {
+		t.Error("the menu still has Status")
+	}
+	if !strings.Contains(page, `<a href="/voicemail">Voicemail</a>
+    <a href="/calls/recordings" aria-current="page">Recordings</a>
+    <a href="/extensions">Extensions</a>`) {
+		t.Error("Recordings is not marked, between Voicemail and Extensions")
+	}
+	if strings.Contains(page, `<a href="/calls" aria-current`) {
+		t.Error("Calls is marked on the Recordings page")
+	}
+	if strings.Contains(get(t, s, viewer, "/"), `href="/calls/recordings">Recordings`) {
+		t.Error("users who may not open Recordings see it in the menu")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/sappsys/VoIP_Server/internal/update"
 	"html"
 	"log/slog"
 	"net/http"
@@ -35,6 +36,10 @@ type Server struct {
 	pbx          *pbx.Server
 	sessions     *auth.Sessions
 	log          *slog.Logger
+
+	updates *update.Checker // nil: no checks
+	exe     string          // the running program, replaced by an update
+	restart func()          // starts the PBX again after an update; nil: by hand
 }
 
 func New(cfg *config.Config, cfgPath, extDir, phonebookDir string, st *store.Store, pbxSrv *pbx.Server, log *slog.Logger) *Server {
@@ -112,7 +117,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/web/", s.handleWebStatic)
 	mux.HandleFunc("/", s.auth(s.handleDashboard))
 	mux.HandleFunc("/status", s.auth(s.handleStatus))
-	mux.HandleFunc("/status/fragment", s.auth(s.handleStatusFragment))
+	mux.HandleFunc("/status/", s.auth(s.handleStatus))
 	mux.HandleFunc("/extensions", s.auth(s.handleExtensions))
 	mux.HandleFunc("/extensions/save", s.auth(s.handleExtensionSave))
 	mux.HandleFunc("/extensions/delete", s.auth(s.handleExtensionDelete))
@@ -179,6 +184,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/backup", s.auth(s.handleBackup))
 	mux.HandleFunc("/backup/download", s.auth(s.handleBackupDownload))
 	mux.HandleFunc("/backup/restore", s.auth(s.handleBackupRestore))
+	mux.HandleFunc("/backup/update/check", s.auth(s.handleUpdateCheck))
+	mux.HandleFunc("/backup/update/install", s.auth(s.handleUpdateInstall))
 	return mux
 }
 
@@ -224,13 +231,18 @@ func (s *Server) renderWithHead(w http.ResponseWriter, r *http.Request, content,
 		back = r.URL.RequestURI()
 	}
 	page = strings.Replace(page, "{{MODE}}", modeForm(look.mode, back), 1)
-	adminNav := ""
+	adminNav, recordingsNav := "", ""
 	if s.isAdmin(r) {
-		adminNav = `<a href="/security">Security</a><a href="/users">Users</a><a href="/backup">Backup</a>`
+		adminNav = `<a href="/security">Security</a><a href="/users">Users</a><a href="/backup">Backup/Update</a>`
+		recordingsNav = `<a href="/calls/recordings">Recordings</a>`
 	}
 	page = strings.Replace(page, "{{ADMIN_NAV}}", adminNav, 1)
+	page = strings.Replace(page, "{{RECORDINGS_NAV}}", recordingsNav, 1)
 	// Mark the current tab; /trunks/save showing an error is still Trunks.
 	tab := `<a href="/` + strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)[0] + `"`
+	if strings.HasPrefix(r.URL.Path, "/calls/recordings") {
+		tab = `<a href="/calls/recordings"`
+	}
 	page = strings.Replace(page, tab, tab+` aria-current="page"`, 1)
 	page = strings.Replace(page, "{{CONTENT}}", s.alertBanner()+content, 1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -281,6 +293,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	admin := s.isAdmin(r)
 	every := s.refreshSeconds(r)
 	body := pageHeader("Dashboard", "Live overview; "+refreshText(every)+".") +
+		s.updateNotice(admin) +
 		liveSection("/dashboard/fragment", every, s.dashboardLiveHTML()) +
 		adminOnly(admin, panel("Reload configuration", formPost("/reload", formActions(`<button type="submit">Reload config</button>`))))
 	s.renderWithHead(w, r, body, statusScript)
@@ -306,6 +319,7 @@ func (s *Server) dashboardLiveHTML() string {
 			statText("SIP listen", fmt.Sprintf("%s:%d", html.EscapeString(cfg.Server.BindHost), cfg.Server.BindPort))+
 			statText("Version", html.EscapeString(version.Version)),
 	)) +
+		activeCallsPanel(report, now) +
 		panel("Trunks", trunkStatusTable(report, now)) +
 		panel("Extensions", extensionLinesTable(report, now))
 }

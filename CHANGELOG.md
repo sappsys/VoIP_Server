@@ -3,8 +3,23 @@
 All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with
-an `alpha` or `beta` prerelease suffix.
+and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+From v1.0.0 releases are standard releases; earlier ones carried an `alpha` or `beta`
+suffix.
+
+## [v1.0.0] - 2026-12-28
+
+The first standard release.
+
+### Changed
+
+- The Status page is removed: its active calls (with state, trunk, duration and park slots) are on the Dashboard, and the call history is on the Calls page. `/status` leads to the Dashboard
+- Recordings has its own place in the menu, between Voicemail and Extensions, for administrators
+- Backup is called Backup/Update in the menu
+
+### Added
+
+- Updates: the PBX checks for a newer release a minute after starting and then daily, and the Dashboard says when one is available. Backup/Update installs it: the program for this system is downloaded, checked against the release's SHA256SUMS, tried with `-version`, put in place (the old one kept as `voip-server.previous`), and the PBX restarts into it
 
 ## [v0.2.5beta] - 2026-12-28
 

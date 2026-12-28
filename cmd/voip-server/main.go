@@ -14,6 +14,7 @@ import (
 	"github.com/sappsys/VoIP_Server/internal/config"
 	"github.com/sappsys/VoIP_Server/internal/pbx"
 	"github.com/sappsys/VoIP_Server/internal/store"
+	"github.com/sappsys/VoIP_Server/internal/update"
 	"github.com/sappsys/VoIP_Server/internal/version"
 	"github.com/sappsys/VoIP_Server/internal/web"
 )
@@ -90,6 +91,17 @@ func main() {
 	}
 
 	webSrv := web.New(cfg, *cfgPath, extDir, phonebookDir, st, pbxSrv, log)
+	// Updates: checked a minute after starting and then daily; an installed one is
+	// started in place of this process once the PBX has stopped cleanly.
+	exe := runningProgram()
+	updates := &update.Checker{Current: version.Version}
+	restartReq := make(chan struct{}, 1)
+	webSrv.SetUpdates(updates, exe, func() {
+		select {
+		case restartReq <- struct{}{}:
+		default:
+		}
+	})
 	httpSrv := &http.Server{Addr: cfg.Web.Listen, Handler: webSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	// SIP has to outlive the signal: calls are ended with BYE before it stops.
@@ -118,13 +130,27 @@ func main() {
 		}
 	}()
 
-	exit := 0
+	go updates.Run(sipCtx, time.Minute, 24*time.Hour, func(r update.Result) {
+		switch {
+		case r.Err != "":
+			log.Warn("update check failed", "error", r.Err)
+		case r.Newer:
+			log.Info("update available", "running", version.Version, "latest", r.Latest.Tag)
+		default:
+			log.Debug("update check", "running", version.Version, "latest", r.Latest.Tag)
+		}
+	})
+
+	exit, restart := 0, false
 	select {
 	case sig := <-sigs:
 		log.Info("stopping", "signal", sig.String())
 	case err := <-failed:
 		log.Error("fatal", "error", err)
 		exit = 1 // lets systemd restart the service
+	case <-restartReq:
+		log.Info("stopping to start the installed update")
+		restart = true
 	}
 	signal.Stop(sigs) // a second signal ends the process at once
 	pbxSrv.HangupAll()
@@ -136,5 +162,22 @@ func main() {
 	_ = pbxSrv.Close()
 	_ = st.Close()
 	log.Info("shutdown complete")
+	if restart {
+		restartInto(exe, log) // returns only if it could not
+		exit = 1              // lets systemd start the new program instead
+	}
 	os.Exit(exit)
+}
+
+// runningProgram is the path of this program, as it is now; an update replaces the
+// file there. Empty if it cannot be found.
+func runningProgram() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return exe
 }

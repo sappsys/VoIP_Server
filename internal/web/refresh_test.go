@@ -13,7 +13,7 @@ func TestRefreshIntervalIsSavedPerUser(t *testing.T) {
 	admin, viewer := loginAs(t, s, "admin"), loginAs(t, s, "viewer")
 	check := func(cookie *http.Cookie, seconds int, text string) {
 		t.Helper()
-		for _, path := range []string{"/", "/status"} {
+		for _, path := range []string{"/"} {
 			page := get(t, s, cookie, path)
 			if !strings.Contains(page, fmt.Sprintf(`data-refresh="%d"`, seconds)) || !strings.Contains(page, text) {
 				t.Errorf("%s does not refresh every %d s", path, seconds)

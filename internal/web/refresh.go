@@ -59,7 +59,7 @@ func refreshPanel(cur int) string {
 		fmt.Fprintf(&opts, `<option value="%d"%s>%s</option>`, n, selectedAttr(n == cur), label)
 	}
 	return panel("Live pages", formPost("/settings/refresh",
-		field("Refresh Dashboard and Status", `<select name="seconds">`+opts.String()+`</select>`)+
+		field("Refresh the Dashboard", `<select name="seconds">`+opts.String()+`</select>`)+
 			formActions(`<button type="submit">Save</button><span class="cell-detail">Saved for your own account. Pages already open change when they are reloaded.</span>`)))
 }
 

@@ -39,8 +39,9 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("restored") == "1" {
 		notice = `<p class="badge badge-online">Backup restored and configuration reloaded.</p>`
 	}
-	body := pageHeader("Backup & restore", "Export or restore the full PBX configuration: <code>config.toml</code>, extensions, SQLite database, greetings, and optional voicemail messages, MOH WAV files and static phonebook XML. Call recordings are not included.") +
+	body := pageHeader("Backup & update", "Export or restore the full PBX configuration: <code>config.toml</code>, extensions, SQLite database, greetings, and optional voicemail messages, MOH WAV files and static phonebook XML. Call recordings are not included. Install a newer release of the PBX under Update.") +
 		notice +
+		s.updatePanel() +
 		panel("Download backup", fmt.Sprintf(`<p>Creates a <code>.tar.gz</code> archive with config, extensions, trunks, greetings, and the SQLite database.</p>
 <form method="get" action="/backup/download" class="stack-form">
 %s
